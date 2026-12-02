@@ -57,9 +57,17 @@ def veneers():
 
 
 class PidLoopHookTests(unittest.TestCase):
-    def run_site(self, seed, tid, sid, attempts, ot_type, instr_per_line=None, start_line=0):
-        """Run the patched site; returns (personality, rng_after, start_line, commit_line)."""
-        site = PidLoopSite(SITE_OFF, RANDOM_OFF, 0x9405, 10, SB2_PTR, RNG)
+    def run_site(self, seed, tid, sid, attempts, ot_type, instr_per_line=None, start_line=0,
+                 static_save_block=False):
+        """Run the patched site; returns (personality, rng_after, start_line, commit_line).
+
+        static_save_block=True models Ruby/Sapphire, where the hook reads the
+        trainer ID straight from gSaveBlock2 instead of through gSaveBlock2Ptr.
+        """
+        if static_save_block:
+            site = PidLoopSite(SITE_OFF, RANDOM_OFF, 0x9405, 10, SB2, RNG, save_block2_indirect=False)
+        else:
+            site = PidLoopSite(SITE_OFF, RANDOM_OFF, 0x9405, 10, SB2_PTR, RNG)
         uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
         uc.mem_map(ROM, 0x01000000)
         for base, size in ((0x02000000, 0x40000), (0x03000000, 0x8000), (0x04000000, 0x1000)):
@@ -72,7 +80,8 @@ class PidLoopHookTests(unittest.TestCase):
         # because the site's long call overwrites it.
         uc.mem_write(ROM + SITE_OFF - 4, struct.pack('<HH', 0xB500, 0x46C0))  # push {lr}; nop
         uc.mem_write(ROM + SITE_OFF, patch + struct.pack('<HH', 0xBC01, 0x4700))  # pop {r0}; bx r0
-        uc.mem_write(SB2_PTR, struct.pack('<I', SB2))
+        if not static_save_block:
+            uc.mem_write(SB2_PTR, struct.pack('<I', SB2))
         uc.mem_write(SB2 + 0x0A, struct.pack('<HH', tid, sid))
         uc.mem_write(RNG, struct.pack('<I', seed))
 
@@ -127,6 +136,13 @@ class PidLoopHookTests(unittest.TestCase):
                 seed, tid, sid = picker.getrandbits(32), picker.getrandbits(16), picker.getrandbits(16)
                 pid, rng_after, _ = model(seed, tid, sid, attempts, 0)
                 self.assertEqual(self.run_site(seed, tid, sid, attempts, 0)[:2], (pid, rng_after))
+
+    def test_static_save_block_matches_model(self):
+        picker = random.Random(17)
+        for _ in range(15):
+            seed, tid, sid = picker.getrandbits(32), picker.getrandbits(16), picker.getrandbits(16)
+            pid, rng_after, _ = model(seed, tid, sid, 2000, 0)
+            self.assertEqual(self.run_site(seed, tid, sid, 2000, 0, static_save_block=True)[:2], (pid, rng_after))
 
     def test_finds_shiny_and_stops(self):
         # Pick a trainer ID that makes the 5th pair shiny; the hook must stop there.

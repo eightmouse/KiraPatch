@@ -99,6 +99,36 @@ SYMBOLS: dict[int, GameSymbols] = {
         save_block2_ptr=0x0300500C,
         save_block1_ptr=0x03005008,
     ),
+    0xAEAC73E6: GameSymbols(
+        name='ruby_rev2',
+        crc32=0xAEAC73E6,
+        create_mon=0x0803A798,
+        create_box_mon=0x0803A808,
+        random=0x08040EA4,
+        rng_value=0x03004818,
+        save_block2_ptr=None,
+        save_block2_static=0x02024EA4,
+    ),
+    0x9CC4410E: GameSymbols(
+        name='sapphire_rev2',
+        crc32=0x9CC4410E,
+        create_mon=0x0803A798,
+        create_box_mon=0x0803A808,
+        random=0x08040EA4,
+        rng_value=0x03004818,
+        save_block2_ptr=None,
+        save_block2_static=0x02024EA4,
+    ),
+    0x1F1C08FB: GameSymbols(
+        name='emerald',
+        crc32=0x1F1C08FB,
+        create_mon=0x08067B4C,
+        create_box_mon=0x08067BBC,
+        random=0x0806F5CC,
+        rng_value=0x03005D80,
+        save_block2_ptr=0x03005D90,
+        save_block1_ptr=0x03005D8C,
+    ),
 }
 
 
@@ -154,13 +184,17 @@ def verify_symbols(rom: bytes, sym: GameSymbols) -> None:
     def u32(addr: int) -> int:
         return struct.unpack_from('<I', rom, addr - ROM_BASE)[0]
 
-    # Random: ldr r2,=gRngValue; ldr r1,[r2]; ldr r0,=MUL; mul; ldr r1,=ADD; add; str; lsr #16; bx lr
-    r = sym.random - ROM_BASE
-    pool = (sym.random + 4 + 0x10) & ~3
-    if u32(pool) != sym.rng_value or u32(pool + 4) != LCG_MUL or u32(pool + 8) != LCG_ADD:
+    # Random: ldr r2,=gRngValue; ldr r1,[r2]; ldr r0,=MUL; muls; ldr r1,=ADD; adds; str
+    # (Emerald then also increments a debug call counter before returning.)
+    def literal(addr: int, rd: int) -> int:
+        hw = struct.unpack_from('<H', rom, addr - ROM_BASE)[0]
+        if (hw & 0xF800) != 0x4800 or ((hw >> 8) & 7) != rd:
+            raise ValueError(f'{sym.name}: Random at 0x{sym.random:08X} does not look like retail Random')
+        return u32(((addr + 4) & ~3) + ((hw & 0xFF) << 2))
+
+    if (literal(sym.random, 2) != sym.rng_value or literal(sym.random + 4, 0) != LCG_MUL
+            or literal(sym.random + 8, 1) != LCG_ADD):
         raise ValueError(f'{sym.name}: Random at 0x{sym.random:08X} does not reference gRngValue/LCG as expected')
-    if struct.unpack_from('<H', rom, r + 0x10)[0] != 0x4770:
-        raise ValueError(f'{sym.name}: Random does not end in bx lr where expected')
 
     # CreateMon must call CreateBoxMon; CreateBoxMon must call Random.
     cm = sym.create_mon - ROM_BASE

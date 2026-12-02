@@ -352,7 +352,7 @@ def parse_args() -> argparse.Namespace:
             "Patch strategy: auto/canonical/reroll uses canonical PID rerolls "
             "(current-standard PKHeX-clean target). legacy/native keep the older "
             "visual-check threshold patch behavior. pidloop is the experimental "
-            "next-generation hook (Method 1 only, FireRed/LeafGreen so far)."
+            "next-generation hook (Method 1 only; wild encounters not yet)."
         ),
     )
     parser.add_argument(
@@ -2202,11 +2202,34 @@ class PidLoopSite:
     random_target: int       # ROM offset of Random
     store_halfword: int      # original `str r4,[sp,#imm]` that saves the personality
     ot_type_reg: int         # high register holding otIdType (8-11)
-    save_block2_ptr: int     # address of gSaveBlock2Ptr (IWRAM)
+    save_block2_ptr: int     # gSaveBlock2Ptr (IWRAM, FRLG/E) or gSaveBlock2 itself (EWRAM, RS)
     rng_value: int           # address of gRngValue (IWRAM)
+    save_block2_indirect: bool = True  # False when save block 2 is static (Ruby/Sapphire)
 
 
 PIDLOOP_SITE_SIZE = 0x14  # bl Random; adds r4,r0,#0; bl Random; lsls; lsrs; lsls; orrs; str
+
+
+def decode_random_function(data: bytearray, offset: int) -> int:
+    """Return gRngValue's address if `offset` is retail Random(), else raise.
+
+    Expected start (all Gen 3 retail builds):
+        ldr r2,=gRngValue; ldr r1,[r2]; ldr r0,=0x41C64E6D; muls r0,r1; ldr r1,=0x6073; adds r0,r0,r1; str r0,[r2]
+    Emerald additionally increments a debug call counter before returning.
+    """
+    def literal(instr_off: int, expected_rd: int) -> int:
+        hw = read_halfword(data, instr_off)
+        if (hw & 0xF800) != 0x4800 or ((hw >> 8) & 7) != expected_rd:
+            raise ValueError("pidloop: personality call target does not look like Random().")
+        lit = ((instr_off + 4) & ~3) + ((hw & 0xFF) << 2)
+        return int.from_bytes(data[lit:lit + 4], "little")
+
+    rng_value = literal(offset, 2)
+    body = tuple(read_halfword(data, offset + 2 * i) for i in (1, 3, 5, 6))
+    if (literal(offset + 4, 0) != LCG_MULTIPLIER or literal(offset + 8, 1) != LCG_INCREMENT
+            or body != (0x6811, 0x4348, 0x1840, 0x6010) or not 0x03000000 <= rng_value < 0x03008000):
+        raise ValueError("pidloop: personality call target does not look like Random().")
+    return rng_value
 
 
 def find_pidloop_site(data: bytearray, create_box_start: int) -> PidLoopSite:
@@ -2231,12 +2254,7 @@ def find_pidloop_site(data: bytearray, create_box_start: int) -> PidLoopSite:
         raise ValueError("pidloop: could not find Random32() personality call in CreateBoxMon.")
     pid_site, random_target, store = site
 
-    # Random must be the retail LCG: gRngValue = gRngValue * 0x41C64E6D + 0x6073.
-    pool = (random_target + 4 + 0x10) & ~3
-    rng_value = int.from_bytes(data[pool:pool + 4], "little")
-    constants = (int.from_bytes(data[pool + 4:pool + 8], "little"), int.from_bytes(data[pool + 8:pool + 12], "little"))
-    if constants != (LCG_MULTIPLIER, LCG_INCREMENT) or not 0x03000000 <= rng_value < 0x03008000:
-        raise ValueError("pidloop: personality call target does not look like Random().")
+    rng_value = decode_random_function(data, random_target)
 
     # otIdType: `mov rX, <high reg>; cmp rX, #2` (OT_ID_RANDOM_NO_SHINY check).
     ot_reg = None
@@ -2250,26 +2268,34 @@ def find_pidloop_site(data: bytearray, create_box_start: int) -> PidLoopSite:
     if ot_reg is None:
         raise ValueError("pidloop: could not find the otIdType comparison after the personality call.")
 
-    # Player branch: `ldr rA,=gSaveBlock2Ptr; ldr rB,[rA]; ldrb rC,[rB,#0xA]`.
-    sb2_ptr = None
+    # Player branch, either
+    #   FRLG/E: `ldr rA,=gSaveBlock2Ptr; ldr rB,[rA]; ldrb rC,[rB,#0xA]`
+    #   RS:     `ldr rA,=gSaveBlock2; ldrb rC,[rA,#0xA]` (static save block)
+    def is_trainer_id_load(halfword: int, base_reg: int) -> bool:
+        return ((halfword & 0xF800) == 0x7800 and ((halfword >> 6) & 0x1F) == 0x0A
+                and ((halfword >> 3) & 7) == base_reg)
+
+    sb2 = None
+    indirect = True
     for off in range(pid_site + PIDLOOP_SITE_SIZE, pid_site + 0x80, 2):
         ldr = read_halfword(data, off)
         if (ldr & 0xF800) != 0x4800:
             continue
         ra = (ldr >> 8) & 7
-        deref = read_halfword(data, off + 2)
-        if (deref & 0xFFC0) != 0x6800 or ((deref >> 3) & 7) != ra:
-            continue
-        rb = deref & 7
-        first_byte = read_halfword(data, off + 4)
-        if (first_byte & 0xF800) == 0x7800 and ((first_byte >> 6) & 0x1F) == 0x0A and ((first_byte >> 3) & 7) == rb:
-            literal = ((off + 4) & ~3) + ((ldr & 0xFF) << 2)
-            sb2_ptr = int.from_bytes(data[literal:literal + 4], "little")
+        literal = ((off + 4) & ~3) + ((ldr & 0xFF) << 2)
+        value = int.from_bytes(data[literal:literal + 4], "little")
+        nxt = read_halfword(data, off + 2)
+        if (nxt & 0xFFC0) == 0x6800 and ((nxt >> 3) & 7) == ra and is_trainer_id_load(read_halfword(data, off + 4), nxt & 7):
+            if 0x03000000 <= value < 0x03008000:
+                sb2, indirect = value, True
+                break
+        if is_trainer_id_load(nxt, ra) and 0x02000000 <= value < 0x02040000:
+            sb2, indirect = value, False
             break
-    if sb2_ptr is None or not 0x03000000 <= sb2_ptr < 0x03008000:
-        raise ValueError("pidloop: could not find gSaveBlock2Ptr in the player OT-ID branch.")
+    if sb2 is None:
+        raise ValueError("pidloop: could not find the player trainer ID load in the OT-ID branch.")
 
-    return PidLoopSite(pid_site, random_target, store, ot_reg, sb2_ptr, rng_value)
+    return PidLoopSite(pid_site, random_target, store, ot_reg, sb2, rng_value, indirect)
 
 
 PIDLOOP_HOOK_ENTRY = 0
@@ -2307,7 +2333,8 @@ def build_pidloop_hook(cave_offset: int, site: PidLoopSite, attempts: int) -> by
     a.hw(0x2801); a.b_cond(COND_EQ, "search")     # OT_ID_PRESET -> vanilla
     a.hw(0x2802); a.b_cond(COND_EQ, "search")     # OT_ID_RANDOM_NO_SHINY -> vanilla
     a.ldr_lit(0, "sb2", site.save_block2_ptr)
-    a.hw(0x6800)                                  # ldr r0,[r0]
+    if site.save_block2_indirect:
+        a.hw(0x6800)                              # ldr r0,[r0] (gSaveBlock2Ptr -> save block 2)
     a.hw(0x7A81, 0x7AC2, 0x0212, 0x4311)          # r1 = TID (bytes 0xA,0xB)
     a.hw(0x7B02, 0x7B43, 0x021B, 0x431A)          # r2 = SID (bytes 0xC,0xD)
     a.hw(0x4051)                                  # eors r1,r2
@@ -2407,8 +2434,6 @@ def build_pidloop_site_patch(site: PidLoopSite, entry_offset: int, call_via_r1: 
 
 
 def patch_data_pidloop(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[str]:
-    if spec.game_code not in {"BPRE", "BPGE"}:
-        raise ValueError("pidloop mode currently supports FireRed and LeafGreen only.")
     cmp_offset = canonical_cmp_site(spec).offset
     create_box_call = find_canonical_create_mon_layout(data, cmp_offset)[0] - 4
     create_box_start = decode_thumb_bl_target(data, create_box_call)
@@ -2425,7 +2450,8 @@ def patch_data_pidloop(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[s
         f"0x{site.pid_site:06X}: CreateBoxMon personality -> pidloop hook at 0x{cave:06X} "
         f"({len(hook)} bytes in end-of-ROM free space, via _call_via_r1 at 0x{call_via_r1:06X}; "
         f"up to {plan.reroll_attempts} PID pairs, otIdType in r{site.ot_type_reg}, "
-        f"gSaveBlock2Ptr 0x{site.save_block2_ptr:08X}, gRngValue 0x{site.rng_value:08X})",
+        f"{'gSaveBlock2Ptr' if site.save_block2_indirect else 'gSaveBlock2'} 0x{site.save_block2_ptr:08X}, "
+        f"gRngValue 0x{site.rng_value:08X})",
     ]
 
 
