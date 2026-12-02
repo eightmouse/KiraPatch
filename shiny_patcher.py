@@ -4,7 +4,7 @@ import argparse
 import binascii
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from pathlib import Path
 from typing import Iterable
@@ -1012,6 +1012,17 @@ WILD_MAX_ITERATION_FACTOR = 4  # cap on dry-run attempts, including skipped ones
 
 
 @dataclass(frozen=True)
+class FeebasSite:
+    """FishingWildEncounter (RS/E): CheckFeebas first, then Feebas or a normal catch."""
+    entry: int          # FishingWildEncounter
+    check_feebas: int   # CheckFeebas (one Random() % 100 on Route 119)
+    cf_call: int        # its `bl CheckFeebas` (the hook resumes right after it)
+    feebas_info: int    # the Feebas WildPokemon entry (address)
+    header_fn: int      # GetCurrentMapWildMonHeader
+    headers: int        # gWildMonHeaders (address)
+
+
+@dataclass(frozen=True)
 class WildSites:
     try_generate: int      # TryGenerateWildMon
     fishing: int           # GenerateFishingEncounter
@@ -1028,6 +1039,7 @@ class WildSites:
     unown_branch: bool = True     # GenerateWildMon special-cases Unown (FRLG)
     clone: "EmeraldClone | None" = None  # Emerald: dry-run a relocated copy of the game's code
     outbreak: int | None = None    # SetUpMassOutbreakEncounter (RS/E)
+    feebas: FeebasSite | None = None  # RS/E: the fishing hook moves up to FishingWildEncounter
 
 
 def _bl_targets(data: bytearray, start: int, end: int) -> list[tuple[int, int]]:
@@ -1129,8 +1141,11 @@ def find_wild_sites(data: bytearray, spec: RomSpec, random_target: int) -> WildS
         raise ValueError("wild: could not identify the fishing generation function.")
     fishing_start, (fish_index, _) = fishing[0]
     outbreak = _outbreak_site(data, entries, repel) if nature_fn is not None else None
-    return WildSites(try_generate, fishing_start, generate, land, water, fish_index, level, repel,
+    wild = WildSites(try_generate, fishing_start, generate, land, water, fish_index, level, repel,
                      random_target, umod, enemy_party, nature_fn, unown_branch, None, outbreak)
+    if nature_fn is not None:                              # Ruby/Sapphire: Feebas on Route 119
+        wild = replace(wild, feebas=_feebas_site(data, wild))
+    return wild
 
 
 # ---------------------------------------------------------------------------
@@ -1248,8 +1263,9 @@ def find_wild_sites_emerald(data: bytearray, spec: RomSpec, random_target: int) 
                          get_mon_data, get_mon_ability, player_party, safari[0])
     if outbreak is not None and not clone.start <= outbreak < clone.end:
         outbreak = None
-    return WildSites(try_generate, fishing, create_wild, 0, water, 0, level, repel,
+    wild = WildSites(try_generate, fishing, create_wild, 0, water, 0, level, repel,
                      random_target, None, enemy_party, None, False, clone, outbreak)
+    return replace(wild, feebas=_feebas_site(data, wild))
 
 
 def _clone_external_targets(data: bytearray, clone: EmeraldClone) -> list[int]:
@@ -1335,6 +1351,29 @@ def _emit_clone_eval(a: "ThumbAsm", data: bytearray, wild: WildSites, pid: PidLo
     a.ldr_lit(0, "ime", REG_IME_ADDR)
     a.hw(0x8801, 0x9100, 0x2100, 0x8001)                   # save IME; IME = 0
     a.hw(0x9701)                                           # str r7,[sp,#4]
+    fb = wild.feebas
+    if fb is not None:
+        # The game's own CheckFeebas and level roll (Hustle and co. included);
+        # then CreateWildMon: the copy on path 1, else the fast nature/PID chain.
+        fn = lambda off: (ROM_EXEC_BASE + off) | 1
+        a.hw(0x6A78, 0x2800); a.b_cond(COND_EQ, "fb_no")   # ldr r0,[r7,#36]
+        a.ldr_lit(3, "checkfeebas", fn(fb.check_feebas)); a.bl_label("call_r3")
+        a.hw(0x0600); a.b_cond(COND_EQ, "fb_no")
+        a.ldr_lit(0, "fbinfo", fb.feebas_info)
+        a.ldr_lit(3, "fblevel", fn(wild.level)); a.bl_label("call_r3")
+        a.hw(0x0604, 0x0E24)                               # r4 = level
+        a.hw(0x69F8, 0x2801); a.b_cond(COND_NE, "fb_fast")
+        a.ldr_lit(0, "fbinfo", fb.feebas_info)
+        a.hw(0x8840, 0x1C21)                               # r0 = species; r1 = level
+        a.bl(clone_base + (wild.generate - clone.start))
+        a.hw(0x2001); a.b("gotc")
+        a.label("fb_fast")
+        a.ldr_lit(1, "rng", pid.rng_value)
+        a.hw(0x6808)
+        a.ldr_lit(2, "mul", LCG_MULTIPLIER)
+        a.ldr_lit(3, "inc", LCG_INCREMENT)
+        a.b("ef_no_level")
+        a.label("fb_no")
     a.hw(0x69F8, 0x2801); a.b_cond(COND_NE, "e_eval_fast") # ldr r0,[r7,#28]; path 1 runs the game's code
     a.hw(0x6838, 0x6879)                                   # r0 = info; r1 = area or rod
     a.hw(0x693A, 0x2A00); a.b_cond(COND_NE, "fishc")       # kind?
@@ -1516,6 +1555,34 @@ def _outbreak_level_code(data: bytearray, outbreak: int, repel: int) -> list[tup
     return ops
 
 
+def _feebas_site(data: bytearray, wild: WildSites) -> FeebasSite | None:
+    """FishingWildEncounter: the only caller of the fishing function. It calls
+    CheckFeebas, then either ChooseWildMonLevel(&feebas) + CreateWildMon, or
+    GetCurrentMapWildMonHeader + the fishing function."""
+    callers = _bl_callers(data, wild.fishing, wild.fishing, min(len(data) - 4, wild.fishing + 0x2000))
+    if len(callers) != 1:
+        return None
+    entry = callers[0]
+    while entry > callers[0] - 0x80 and (read_halfword(data, entry) & 0xFF00) != 0xB500:
+        entry -= 2
+    calls = _bl_targets(data, entry, callers[0] + 4)
+    if [t for _, t in calls][1:3] != [wild.level, wild.generate] or len(calls) != 5 or calls[4][1] != wild.fishing:
+        return None
+    r4_loads = []
+    for off in range(entry, callers[0], 2):
+        hw = read_halfword(data, off)
+        if (hw & 0xFF00) == 0x4C00:                        # ldr r4,[pc,#imm]
+            lit = ((off + 4) & ~3) + ((hw & 0xFF) << 2)
+            r4_loads.append(int.from_bytes(data[lit:lit + 4], "little"))
+    if len(r4_loads) != 2 or 0x3410 not in [read_halfword(data, o) for o in range(calls[3][0], callers[0], 2)]:
+        return None                                        # headers + 0x10 = fishMonsInfo
+    cf_call = calls[0][0]
+    if len(_entry_patch(entry, 0)) > cf_call + 4 - entry:
+        return None
+    _displaced(data, entry, cf_call - entry)
+    return FeebasSite(entry, calls[0][1], cf_call, r4_loads[0], calls[3][1], r4_loads[1])
+
+
 def _displaced(data: bytearray, start: int, length: int) -> bytes:
     """Prologue bytes moved into the hook; must not depend on their address."""
     for off in range(start, start + length, 2):
@@ -1543,7 +1610,9 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     clone = wild.clone
     try_len = len(_entry_patch(wild.try_generate, 0))
     fish_len = len(_entry_patch(wild.fishing, 0))
-    stub_kinds = [(0, wild.try_generate, try_len), (1, wild.fishing, fish_len)]
+    stub_kinds = [(0, wild.try_generate, try_len)]
+    if wild.feebas is None:
+        stub_kinds.append((1, wild.fishing, fish_len))
     if wild.outbreak is not None:
         stub_kinds.append((2, wild.outbreak, len(_entry_patch(wild.outbreak, 0))))
     a = ThumbAsm(cave)
@@ -1576,11 +1645,38 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
         a.hw(0x4718)                                       # bx r3
         a.flush_pool()
 
+    fb = wild.feebas
+    if fb is not None:
+        # FishingWildEncounter(rod): search with the fishing table and rod as
+        # GenerateFishingWildMon would get them; each attempt starts with CheckFeebas.
+        a.label("stub3")
+        a.hw(0xB507)                                       # push {r0,r1,r2,lr}
+        call("wildheader", fb.header_fn)
+        a.hw(0x0400, 0x0C00)                               # r0 = header index (u16)
+        a.hw(0x0081, 0x1809, 0x0089)                       # r1 = index * 20
+        a.ldr_lit(2, "fishinfo", fb.headers + 0x10)
+        a.hw(0x1889, 0x6808)                               # r0 = gWildMonHeaders[index].fishMonsInfo
+        a.hw(0x9900, 0x0609, 0x0E09)                       # r1 = rod
+        a.hw(0x2200, 0x2303)                               # r2 = 0; kind 3
+        a.bl_label("search")
+        a.hw(0xBC0F, 0x469E)                               # pop {r0-r3}; mov lr,r3
+        for off in range(fb.entry, fb.cf_call, 2):
+            a.hw(read_halfword(data, off))
+        call("checkfeebas", fb.check_feebas)               # the displaced `bl CheckFeebas`
+        a.ldr_lit(3, "resume3", fn(fb.cf_call + 4))
+        a.hw(0x4718)                                       # bx r3
+        a.flush_pool()
+
     # search(info, area_or_rod, flags, kind). Frame: [0]info [4]area [8]flags
     # [12]tid^sid [16]kind [20]start scanline [24]s0 [28]path [32]lead nature
     a.label("search")
     a.hw(0xB5F0, 0xB08A)                                   # push {r4-r7,lr}; sub sp,#40
     a.hw(0x9000, 0x9101, 0x9202, 0x9304)                   # str r0-r3 -> [sp,#0/4/8/16]
+    if wild.feebas is not None:
+        a.hw(0x2500, 0x9804, 0x2803); a.b_cond(COND_NE, "fb_kind")
+        a.hw(0x2001, 0x9004, 0x2501)                       # kind 1 (fishing); r5 = 1
+        a.label("fb_kind")
+        a.hw(0x9509)                                       # str r5,[sp,#36] (check Feebas first)
     if wild.outbreak is not None:
         # Outbreak: no slot or level rolls, fixed level. If an active repel blocks
         # that level, no attempt can change it, so keep vanilla's own result
@@ -1728,7 +1824,7 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     if clone is not None:
         _emit_clone_eval(a, data, wild, pid, clone, clone_base)
         code = a.finish()
-        return code, a.labels["stub0"], a.labels["stub1"], dict(a.labels)
+        return code, a.labels["stub0"], a.labels.get("stub1", a.labels.get("stub3")), dict(a.labels)
 
     # eval(frame): one dry-run attempt from the current gRngValue.
     # Returns 0 skipped (repel/Unown), 1 not shiny, 2 shiny, and leaves
@@ -1738,6 +1834,20 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.ldr_lit(0, "ime", REG_IME_ADDR)
     a.hw(0x8801, 0x9100, 0x2100, 0x8001)                   # save IME; IME = 0
     a.hw(0x9701)                                           # str r7,[sp,#4]
+    if wild.feebas is not None:
+        # The game's own CheckFeebas; on TRUE its own level roll, then CreateWildMon's
+        # nature and PID. On FALSE the attempt goes on as a normal catch.
+        a.hw(0x6A78, 0x2800); a.b_cond(COND_EQ, "fb_no")   # ldr r0,[r7,#36]
+        call("checkfeebas", wild.feebas.check_feebas)
+        a.hw(0x0600); a.b_cond(COND_EQ, "fb_no")
+        a.ldr_lit(0, "fbinfo", wild.feebas.feebas_info)
+        call("level", wild.level)
+        a.ldr_lit(1, "rng", pid.rng_value)
+        a.hw(0x6808)                                       # ldr r0,[r1]
+        a.ldr_lit(2, "mul", LCG_MULTIPLIER)
+        a.ldr_lit(3, "inc", LCG_INCREMENT)
+        a.b("nature")
+        a.label("fb_no")
     if wild.outbreak is not None:
         a.hw(0x6938, 0x2802); a.b_cond(COND_EQ, "ob_eval")     # outbreak: nature onward
     a.hw(0x69F8, 0x2800); a.b_cond(COND_EQ, "fast")        # ldr r0,[r7,#28]; need slot/level?
@@ -1837,7 +1947,7 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.hw(0x1C10)                                           # adds r0,r2,#0
     a.hw(0xB002, 0xBCF0, 0xBC02, 0x4708)                   # add sp,#8; pop {r4-r7}; pop {r1}; bx r1
     code = a.finish()
-    return code, a.labels["stub0"], a.labels["stub1"], dict(a.labels)
+    return code, a.labels["stub0"], a.labels.get("stub1", a.labels.get("stub3")), dict(a.labels)
 
 
 def patch_wild(data: bytearray, spec: RomSpec, plan: OddsPlan, pid: PidLoopSite) -> list[str]:
@@ -1862,12 +1972,13 @@ def patch_wild(data: bytearray, spec: RomSpec, plan: OddsPlan, pid: PidLoopSite)
             veneers={t: labels[f"v_{t:x}"] for t in _clone_external_targets(data, clone)},
         )
     try_patch = _entry_patch(wild.try_generate, stub_try)
-    fish_patch = _entry_patch(wild.fishing, stub_fish)
+    fish_entry = wild.feebas.entry if wild.feebas is not None else wild.fishing
+    fish_patch = _entry_patch(fish_entry, stub_fish)
     data[cave:cave + len(code)] = code
     if block:
         data[clone_base:clone_base + len(block)] = block
     data[wild.try_generate:wild.try_generate + len(try_patch)] = try_patch
-    data[wild.fishing:wild.fishing + len(fish_patch)] = fish_patch
+    data[fish_entry:fish_entry + len(fish_patch)] = fish_patch
     if outbreak_patch:
         data[wild.outbreak:wild.outbreak + len(outbreak_patch)] = outbreak_patch
     detail = "; nature via PickWildMonNature" if wild.nature_fn else ""
@@ -1875,8 +1986,10 @@ def patch_wild(data: bytearray, spec: RomSpec, plan: OddsPlan, pid: PidLoopSite)
         detail = f"; dry-runs a copy of 0x{clone.start:06X}-0x{clone.end:06X} at 0x{clone_base:06X}"
     if wild.outbreak is not None:
         detail += f"; mass outbreaks at 0x{wild.outbreak:06X}"
+    if wild.feebas is not None:
+        detail += "; fishing hooked in FishingWildEncounter (Feebas included)"
     return [
-        f"0x{wild.try_generate:06X}/0x{wild.fishing:06X}: TryGenerateWildMon / fishing "
+        f"0x{wild.try_generate:06X}/0x{fish_entry:06X}: TryGenerateWildMon / fishing "
         f"-> wild hook at 0x{cave:06X} ({len(code)} bytes; up to {plan.reroll_attempts} attempts{detail})",
     ]
 

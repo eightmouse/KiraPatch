@@ -86,6 +86,11 @@ class GameSymbols:
     outbreak_fn: int | None = None
     outbreak_species_offset: int | None = None
     save_block1_static: int | None = None
+    # Feebas (RS/E): FishingWildEncounter, where it starts the battle (the harness
+    # stops there), and GetFishingSpotId (the harness picks the spot).
+    fishing_encounter: int | None = None
+    fishing_encounter_end: int | None = None
+    get_fishing_spot: int | None = None
 
 
 # Derived from the ROM bytes and cross-checked against the pret decomp layout:
@@ -141,6 +146,9 @@ SYMBOLS: dict[int, GameSymbols] = {
         outbreak_fn=0x08084F70,
         outbreak_species_offset=0x2AFC,
         save_block1_static=0x02025734,
+        fishing_encounter=0x0808543C,
+        fishing_encounter_end=0x0808548C,
+        get_fishing_spot=0x080849A4,
     ),
     0x9CC4410E: GameSymbols(
         name='sapphire_rev2',
@@ -160,6 +168,9 @@ SYMBOLS: dict[int, GameSymbols] = {
         outbreak_fn=0x08084F70,
         outbreak_species_offset=0x2AFC,
         save_block1_static=0x02025734,
+        fishing_encounter=0x0808543C,
+        fishing_encounter_end=0x0808548C,
+        get_fishing_spot=0x080849A4,
     ),
     0x1F1C08FB: GameSymbols(
         name='emerald',
@@ -178,6 +189,9 @@ SYMBOLS: dict[int, GameSymbols] = {
         sample_land_info=0x08550814,  # Route 101
         outbreak_fn=0x080B505C,
         outbreak_species_offset=0x2B90,
+        fishing_encounter=0x080B5734,
+        fishing_encounter_end=0x080B5784,
+        get_fishing_spot=0x080B48C4,
     ),
 }
 
@@ -370,13 +384,41 @@ class Gen3Cpu:
         self.last_return = uc.reg_read(UC_ARM_REG_R0)
         return counter[0] if count_instructions else None
 
+    def _fishing_encounter(self, rod: int, feebas_tile: bool | None, count_instructions: bool) -> int | None:
+        """FishingWildEncounter(rod), as the game fishes: on Route 119 facing a Feebas
+        spot (True) or another spot (False), or on Route 103 (None). GetFishingSpotId
+        is answered from CheckFeebas's own list of Feebas spots, and the call ends
+        where the game would start the battle."""
+        uc = self.uc
+        sb1 = self.sym.save_block1_static or SAVEBLOCK1_BUFFER
+        self.write(sb1 + 4, bytes([0, 34 if feebas_tile is not None else 18]))  # ROUTE119 / ROUTE103
+
+        def spot(_uc, _addr, _size, _data):
+            first_feebas_spot = struct.unpack('<H', self.read(uc.reg_read(UC_ARM_REG_SP), 2))[0]
+            uc.reg_write(UC_ARM_REG_R0, first_feebas_spot if feebas_tile else 0xFFFF)
+            uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+
+        def battle(_uc, _addr, _size, _data):
+            uc.reg_write(UC_ARM_REG_PC, RETURN_SENTINEL | 1)
+
+        hooks = [uc.hook_add(UC_HOOK_CODE, spot, begin=self.sym.get_fishing_spot, end=self.sym.get_fishing_spot),
+                 uc.hook_add(UC_HOOK_CODE, battle, begin=self.sym.fishing_encounter_end,
+                             end=self.sym.fishing_encounter_end)]
+        try:
+            return self.call(self.sym.fishing_encounter, [rod], count_instructions=count_instructions,
+                             max_instructions=400_000_000)
+        finally:
+            for hook in hooks:
+                uc.hook_del(hook)
+
     def generate_wild(self, *, seed: int, tid: int, sid: int, info: int | None = None, area: int = 0,
                       flags: int = 0, fishing_rod: int | None = None, fresh_ram: bool = True,
                       count_instructions: bool = False, repel_steps: int = 0,
                       lead_level: int = 0, map_num: int | None = None,
                       ram_writes: tuple[tuple[int, bytes], ...] = (),
                       lead: tuple[int, int, int] | None = None,
-                      outbreak: tuple | None = None) -> GeneratedMon:
+                      outbreak: tuple | None = None,
+                      feebas_tile: bool | None = None) -> GeneratedMon:
         """TryGenerateWildMon(info, area, flags), or GenerateFishingEncounter(info, rod).
 
         The result is gEnemyParty[0]. `commit_state` on the returned object is
@@ -431,7 +473,9 @@ class Gen3Cpu:
         hook = self.uc.hook_add(UC_HOOK_MEM_WRITE, on_write, begin=self.sym.rng_value,
                                 end=self.sym.rng_value + 3)
         try:
-            if outbreak is not None:
+            if feebas_tile is not None or (fishing_rod is not None and self.sym.fishing_encounter):
+                n = self._fishing_encounter(fishing_rod or 0, feebas_tile, count_instructions)
+            elif outbreak is not None:
                 n = self.call(self.sym.outbreak_fn, [flags],
                               count_instructions=count_instructions, max_instructions=400_000_000)
             elif fishing_rod is None:

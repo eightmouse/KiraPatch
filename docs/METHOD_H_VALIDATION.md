@@ -96,8 +96,18 @@ Emerald the outbreak function directly follows `GenerateFishingWildMon`, so it
 is part of the relocated copy, and leads with extra rolls (Cute Charm and
 Synchronize) go through it exactly as in `TryGenerateWildMon`.
 
-Not boosted yet: Unown in the Tanoby chambers (FRLG) and Feebas (RS, Emerald).
-They stay exactly vanilla.
+Feebas (RS, Emerald): `FishingWildEncounter` calls `CheckFeebas` first. On
+Route 119 that is one `Random() % 100` roll (a Feebas spot gives Feebas below
+50), and only then either the Feebas level roll and `CreateWildMon`, or
+`GenerateFishingWildMon`. So in these games the fishing hook sits at the entry
+of `FishingWildEncounter` (its only caller) instead: the stub looks up the
+map's fishing table as the game does, and each attempt runs the game's own
+`CheckFeebas` and, for Feebas, its own level roll before the usual nature and
+PID chain (Emerald: through the relocated `CreateWildMon` when a lead ability
+adds rolls). Feebas and normal catches are searched together, so the share of
+Feebas among shinies stays what it is in the unpatched game.
+
+Not boosted yet: Unown in the Tanoby chambers (FRLG). They stay exactly vanilla.
 
 ## CPU sweeps
 
@@ -145,6 +155,14 @@ vanilla attempt must stay blocked. Half the encounters set the repel flag.
 | Emerald, outbreak, Hustle / Static / Keen Eye lead | 1/64 | 2,000 each | 36 each | 1/56 | pass |
 | Emerald, outbreak, repel with a level 3 lead | 1/64 | 2,000 | 36 | 1/56 | pass |
 | Emerald, outbreak, repel with a level 40 lead | 1/64 | 2,000 | 17 | 1/59 of 1,000 unblocked | pass (1,000 blocked, kept vanilla) |
+| Ruby, Route 119 Feebas spot, Super Rod | 1/64 | 4,000 | 57 | 1/70 | pass |
+| Ruby, Route 119 Feebas spot, Old Rod | 1/64 | 2,000 | 27 | 1/74 | pass |
+| Ruby, Route 119 other spot | 1/64 | 2,000 | 34 | 1/59 | pass |
+| Ruby / Emerald, Feebas spot | 1/1 | 100 each | 99 each | 99% | pass |
+| Sapphire, Route 119 Feebas spot | 1/64 | 2,000 | 27 | 1/74 | pass |
+| Emerald, Route 119 Feebas spot | 1/64 | 4,000 | 57 | 1/70 | pass |
+| Emerald, Feebas spot, Synchronize / Cute Charm / Hustle / Static / Suction Cups lead | 1/64 | 2,000 each | 27 to 36 | 1/56 to 1/74 | pass |
+| Ruby / Sapphire / Emerald, Route 103 fishing (all rods) | 1/64 | 13,000 total | 200 | 1/65 | pass |
 
 Cost per encounter: about 250,000 to 500,000 instructions at 1/64 against about
 170,000 unpatched (a few frames during the battle transition), and roughly 3
@@ -161,7 +179,14 @@ python tools/cpu_sweep.py ".roms/Pokemon - Fire Red.gba" --wild --mode pidloop -
 python tools/cpu_sweep.py ".roms/Pokemon - Emerald.gba" --wild --mode pidloop --patch-odds 64 --flags 3 --lead 63 0 20
 python tools/cpu_sweep.py ".roms/Pokemon - Emerald.gba" --wild --mode pidloop --patch-odds 64 --flags 3 --outbreak 300 20 --lead 35 0 20
 python tools/check_outbreaks.py
+python tools/cpu_sweep.py ".roms/Pokemon - Ruby.gba" --wild --mode pidloop --patch-odds 64 --rod 2 --feebas 1
+python tools/check_feebas.py
 ```
+
+Shiny Route 119 catches (`tools/check_feebas.py`): 15 from Ruby, Sapphire and
+Emerald at 1/1, all identical to vanilla at the committed state and legal
+(Feebas `SwarmFish50`, Carvanha Super Rod, `Method_1`). At 1/1 on a Feebas
+spot, 209 of 400 shinies are Feebas (52%), the same split as unpatched.
 
 Shiny outbreak Pokemon (`tools/check_outbreaks.py`, PKHeX.Core 26.10.18): the TV
 outbreaks Seedot on Route 102 and Skitty on Route 116, 3 each in Ruby and
@@ -216,7 +241,7 @@ the encounter at vanilla's point in the frame. The samples are small.
 
 ## Still open
 
-- Unown in the Tanoby chambers; Feebas.
-- Mass outbreaks have harness sweeps and PKHeX checks, but no gameplay check yet.
+- Unown in the Tanoby chambers.
+- Mass outbreaks and Feebas have harness sweeps and PKHeX checks, but no gameplay check yet.
 - Rock Smash and Sweet Scent go through `TryGenerateWildMon` and are covered
   by the same hook, but have no dedicated sweep.

@@ -346,7 +346,7 @@ def sweep_wild(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed: i
                max_failures: int = 20, repel_lead_level: int = 0, table: int | None = None,
                area: int = 0, rod: int | None = None, map_num: int | None = None,
                lead: tuple[int, int, int] | None = None, flags_override: int | None = None,
-               outbreak: tuple[int, int] | None = None) -> dict:
+               outbreak: tuple[int, int] | None = None, feebas_tile: bool | None = None) -> dict:
     """Wild encounters (Method H) on the ROM's sample land table.
 
     For each encounter: the patched Pokemon must be byte-identical to vanilla
@@ -362,7 +362,7 @@ def sweep_wild(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed: i
     failures: list[dict] = []
     shinies = rerolled = vanilla_shiny = checked = blocked = 0
     repel = dict(repel_steps=100, lead_level=repel_lead_level) if repel_lead_level else {}
-    where = dict(info=table, area=area, fishing_rod=rod, map_num=map_num, lead=lead, outbreak=outbreak)
+    where = dict(info=table, area=area, fishing_rod=rod, map_num=map_num, lead=lead, outbreak=outbreak, feebas_tile=feebas_tile)
     max_distance = 0
     started = time.perf_counter()
     for i in range(seeds):
@@ -425,7 +425,8 @@ def sweep_wild(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed: i
         'patch_mode': plan.applied_mode,
         'rom': patched.sym.name,
         'table': f'0x{(table or patched.sym.sample_land_info):08X}',
-        'area': ('outbreak' if outbreak else 'fishing' if rod is not None
+        'area': ('outbreak' if outbreak else ('route 119 feebas spot' if feebas_tile else 'route 119 water')
+                 if feebas_tile is not None else 'fishing' if rod is not None
                  else {0: 'land', 1: 'water', 2: 'rocks'}.get(area, area)),
         'rod': rod,
         'requested_odds': plan.requested_odds,
@@ -476,6 +477,8 @@ def main() -> int:
     ap.add_argument('--flags', type=int, help='wild: TryGenerateWildMon flags for odd encounters (default 1)')
     ap.add_argument('--outbreak', type=int, nargs=2, metavar=('SPECIES', 'LEVEL'),
                     help='wild: run SetUpMassOutbreakEncounter for this outbreak instead (RS/E)')
+    ap.add_argument('--feebas', type=int, choices=(0, 1),
+                    help='wild: fish on Route 119 (RS/E) facing a Feebas spot (1) or another spot (0); use with --rod')
     args = ap.parse_args()
 
     clean = args.rom.read_bytes()
@@ -491,7 +494,8 @@ def main() -> int:
                             area=args.area, rod=args.rod, map_num=args.map_num,
                             lead=tuple(args.lead) if args.lead else None,
                             flags_override=args.flags,
-                            outbreak=tuple(args.outbreak) if args.outbreak else None)
+                            outbreak=tuple(args.outbreak) if args.outbreak else None,
+                            feebas_tile=None if args.feebas is None else bool(args.feebas))
         report['patch_changes'] = changes
     elif args.patch_odds is None:
         report = sweep_vanilla(vanilla, args.seeds, args.rng_seed, tuple(args.species), args.level)
