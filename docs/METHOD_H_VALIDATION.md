@@ -112,16 +112,28 @@ vanilla attempt must stay blocked. Half the encounters set the repel flag.
 | Ruby, Super Rod | 1/64 | 20,000 | 341 | 1/59 | pass |
 | Ruby, Safari Zone flag set | 1/64 | 300 | 6 | small sample | pass |
 | Sapphire, Route 101 grass | 1/64 | 50,000 | 758 | 1/66 | pass |
+| Emerald, Route 101 grass | 1/64 | 50,000 | 806 | 1/62 | pass |
+| Emerald, Route 101 grass | 1/1 | 500 | 500 | 100% | pass |
+| Emerald, Synchronize lead | 1/64 | 10,000 | 154 | 1/65 | pass |
+| Emerald, Hustle lead | 1/64 | 10,000 | 175 | 1/57 | pass |
+| Emerald, Cute Charm lead | 1/64 | 5,000 | 70 | 1/71 | pass |
+| Emerald, Static lead, partly Electric table | 1/64 | 5,000 | 77 | 1/65 | pass |
+| Emerald, Keen Eye lead (level 20) | 1/64 | 5,000 | 60 | 1/63 | pass (1,237 cancelled) |
+| Emerald, repel with a level 3 lead | 1/64 | 4,000 | 44 | 1/68 | pass (1,159 blocked) |
 
 Cost per encounter: about 250,000 to 500,000 instructions at 1/64 against about
 170,000 unpatched (a few frames during the battle transition), and roughly 3
-to 15 million at 1/1 (about 0.4 to 2 seconds).
+to 15 million at 1/1 (about 0.4 to 2 seconds). In Emerald, a Cute Charm, Static, Magnet
+Pull, Keen Eye or Intimidate lead, an active repel or the Safari Zone take the
+exact path at about 2.1 to 2.5 million instructions at 1/64 (roughly a quarter
+of a second); at 1/1 those cases are slow.
 
 ```powershell
 $env:PYTHONPATH = (Resolve-Path artifacts/tooling_dependencies).Path
 python tools/cpu_sweep.py ".roms/Pokemon - Fire Red.gba" --wild --mode pidloop --patch-odds 64 --seeds 100000
 python tools/cpu_sweep.py ".roms/Pokemon - Fire Red.gba" --wild --mode pidloop --patch-odds 64 --repel-lead-level 3
 python tools/cpu_sweep.py ".roms/Pokemon - Fire Red.gba" --wild --mode pidloop --patch-odds 64 --table 0x083C7890 --rod 2
+python tools/cpu_sweep.py ".roms/Pokemon - Emerald.gba" --wild --mode pidloop --patch-odds 64 --flags 3 --lead 63 0 20
 ```
 
 ## Gameplay checks
