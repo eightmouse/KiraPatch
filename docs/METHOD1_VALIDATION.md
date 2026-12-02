@@ -112,6 +112,30 @@ pushed IV generation to a random point in the frame and a VBlank landed between
 IV1 and IV2. The CPU harness has no VBlank, so it could not see this; the
 search-and-phase design above is the fix.
 
+## Gift eggs and roamers
+
+Both are created by a plain `CreateMon` with a random personality and the
+player's trainer ID, so they go through the same hook as starters:
+
+- Gift eggs (Togepi in FireRed/LeafGreen, Wynaut in Ruby/Sapphire/Emerald):
+  `ScriptGiveEgg` calls `CreateEgg`, which calls `CreateMon` and then sets the
+  egg fields.
+- Roamers (the FireRed/LeafGreen beasts, Latios/Latias): `CreateInitialRoamerMon`
+  calls `CreateMon` once and stores the PID and IVs; `CreateRoamerMonInstance`
+  rebuilds the same Pokemon whenever it is met.
+
+`tools/check_gift_eggs.py` and `tools/check_roamers.py` run the game's own
+functions in the CPU harness, patched and unpatched, and check the shiny
+results with headless PKHeX.Core 26.10.18:
+
+| Case | Games | Checked | Matches vanilla at the later seed | PKHeX on shiny results |
+|---|---|---|---|---|
+| Gift egg | FireRed (Togepi), Ruby and Emerald (Wynaut) | 440 per game (400 at 1/64, 40 at 1/1) | all | 9 legal, Method 1 |
+| Roamer, created then met on a roaming route | FireRed (Entei), Ruby and Emerald (Latios) | 330 per game (300 at 1/64, 30 at 1/1) | all | 9 legal; FireRed and Ruby `Method_1_Roamer` (the retail roamer IV quirk, kept as is), Emerald `Method_1` |
+
+Gifts and legendaries call `CreateMon` the same way as starters, which are
+covered by the sweeps and gameplay checks above.
+
 ## Still open
 
 - Gameplay checks on Sapphire (its code is identical to Ruby's apart from
