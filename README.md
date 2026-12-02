@@ -13,7 +13,7 @@ Higher shiny odds for Gen 3 Pokemon games, with real shinies instead of visual-o
 >
 > For `2.0.0`, stick to `1/128` or `1/256`. Anything at `1/32` or below can freeze.
 >
-> I am now reworking how the patch hooks into the game so it is simpler, covers every encounter type the same way, and does not freeze at low odds. See [What's Next](#whats-next).
+> The next version is well underway. Starters, gifts, statics and legendaries are done for all five games, with odds all the way down to `1/1` and no freezes. Wild encounters are next. See [Next Version Progress](#next-version-progress).
 
 ## Disclaimer
 KiraPatch is for educational and archival use.
@@ -52,7 +52,8 @@ Gen 3 has two main ways of generating Pokemon, and they matter for legality:
 - **Method H**: wild encounters. The game picks a nature first, then rolls personality values until one matches.
 
 Modes:
-- `auto`, `canonical`, `reroll`: the reroll method above. Use these.
+- `auto`, `canonical`, `reroll`: the reroll method above, as shipped in `2.0.0`. Use these for now.
+- `pidloop`: the next-version hook. Experimental: it covers starters, gifts, statics and legendaries, but leaves wild encounters at normal odds until Method H is done.
 - `native`, `legacy`: older threshold-style patches. Not recommended if legality matters.
 
 ## Are They Real Shinies?
@@ -68,7 +69,7 @@ That is the whole point of the reroll modes, but here is where `2.0.0` honestly 
 | Wild encounters (Method H) | Patched, less tested. |
 | Eggs | Not covered yet. |
 
-These are results under current PKHeX checks, not a guarantee against every future check. The next version is built to close that gap. See [What's Next](#whats-next).
+These are results under current PKHeX checks, not a guarantee against every future check. The next version is built to close that gap. See [Next Version Progress](#next-version-progress).
 
 ## Which Odds Should I Pick?
 For `2.0.0`:
@@ -90,6 +91,8 @@ It opens a small window where you can:
 - pick your odds
 - patch (always in `auto` mode)
 
+The next version comes with a redesigned window: drag and drop, clean ROM and revision detection, an odds slider from vanilla to always, and a light/dark theme switch.
+
 Output files are named `<input_stem>.shiny_1inN.gba`. If that file already exists, a version suffix is added. Your original ROM is never overwritten.
 
 ### CLI
@@ -110,7 +113,7 @@ python shiny_patcher.py
 ### Arguments
 - `input_rom`: source `.gba` ROM path
 - `--odds N`: shiny rate as `1 in N`
-- `--mode {auto,canonical,reroll,native,legacy}`
+- `--mode {auto,canonical,reroll,pidloop,native,legacy}`
 - `--output PATH`: optional output ROM path
 - `--overwrite-output`: allow replacing an existing output file
 - `--guided`: interactive wizard
@@ -129,20 +132,31 @@ python shiny_patcher.py
 - `0xDAFFECEC` - Pokemon LeafGreen Version (USA, Europe) Rev 1
 - `0x1F1C08FB` - Pokemon Emerald Version (USA, Europe) Rev 0
 
-## What's Next
-The next version is a rework of how KiraPatch hooks into the game. The goal is shinies that **can't be distinguished from vanilla**: every Pokemon the patch produces is one an unpatched game could have produced on its own, just on a later roll.
+## Next Version Progress
+The next version reworks how KiraPatch hooks into the game. The goal is shinies that **can't be distinguished from vanilla**: every Pokemon the patch produces is one an unpatched game could have produced on its own, just on a later roll.
 
-Planned changes:
-- **One hook per encounter family** instead of a separate hook for each caller. Method 1 (starters, gifts, statics, legendaries) gets one hook, wild encounters (Method H) get another.
-- **Wild encounters reroll the full encounter**, not just the personality value, so the whole sequence looks exactly like vanilla.
-- **No freezes at any setting.** Every reroll loop has a hard limit and falls back to a normal Pokemon. Low odds only cost a short pause, which will be measured and published per encounter type.
-- **Much lower odds.** Method 1 could go close to guaranteed shinies. Wild encounters should reach `1/4` or `1/2`.
-- **Proper verification.** Every hook is tested directly against the unpatched game across hundreds of thousands of RNG seeds, with a small set of real gameplay runs on top.
+| | Status |
+|---|---|
+| Starters, gifts, statics, legendaries (Method 1) | Done for all five games |
+| Wild encounters (Method H) | Next |
+| Eggs | After that |
+| New patcher window | Done |
 
-Eggs come after that.
+What changed for Method 1:
+- **One hook for everything Method 1.** Instead of a separate hook for each caller, a single hook inside the function every Pokemon goes through.
+- **No freezes at any setting.** Each attempt costs a few dozen instructions instead of around a hundred thousand, so `1/64` costs about the same as the unpatched game and even `1/1` (shiny almost every time) is fine.
+- **Same timing as the game.** The search runs on a copy of the random number generator, and the rest of the Pokemon is generated at the same moment in the frame as the unpatched game would. The first gameplay test without this produced Method 4 starters that PKHeX rejected; with it they come out Method 1 and legal.
+- **Nothing overwritten.** The hook lives in the free space at the end of the ROM.
+- **Tested against the unpatched game.** Over 700,000 generated Pokemon across all five games, each checked to be byte-identical to what the unpatched game makes from a later seed, plus real gameplay saves checked with PKHeX: all legal, Method 1.
+
+Details and numbers: [Method 1 validation](docs/METHOD1_VALIDATION.md).
 
 ## Development
-Validation tooling (headless PKHeX checks, save extraction, emulator replay) is documented in [Tooling v1](docs/TOOLING_BASELINE.md) and [Method 1 validation](docs/METHOD1_VALIDATION.md). These are development tools only and are not part of the patcher.
+Validation tooling is development-only and not part of the patcher:
+- `tools/gen3_cpu.py` and `tools/cpu_sweep.py` run the game's own Pokemon generation code on a CPU emulator across many RNG seeds and compare patched results with vanilla.
+- `tools/extract_gen3_party_from_save.py` and `tools/pkhex_headless.py` read the party from a real save and check it with PKHeX.Core.
+
+See [Method 1 validation](docs/METHOD1_VALIDATION.md) and [Tooling v1](docs/TOOLING_BASELINE.md). To run or build the new window: `python -m pip install -r requirements-gui.txt`, then `python kira_patch_gui.py` or `build_standalone.bat`.
 
 ## License
 Distributed under the MIT License. See `LICENSE` for more information.
