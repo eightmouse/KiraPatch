@@ -13,7 +13,7 @@ Higher shiny odds for Gen 3 Pokemon games, with real shinies instead of visual-o
 >
 > For `2.0.0`, stick to `1/128` or `1/256`. Anything at `1/32` or below can freeze.
 >
-> The next version is well underway. Starters, gifts, statics and legendaries are done for all five games, with odds all the way down to `1/1` and no freezes. Wild encounters are done for Ruby, Sapphire, FireRed and LeafGreen; Emerald is next. See [Next Version Progress](#next-version-progress).
+> The next version is well underway. Starters, gifts, statics and legendaries are done for all five games, with odds all the way down to `1/1` and no freezes. Wild encounters are done for all five games. See [Next Version Progress](#next-version-progress).
 
 ## Disclaimer
 KiraPatch is for educational and archival use.
@@ -138,7 +138,7 @@ The next version reworks how KiraPatch hooks into the game. The goal is shinies 
 | | Status |
 |---|---|
 | Starters, gifts, statics, legendaries (Method 1) | Done for all five games |
-| Wild encounters (Method H) | Ruby, Sapphire, FireRed and LeafGreen done; Emerald next |
+| Wild encounters (Method H) | Done for all five games (Emerald: CPU-verified, gameplay check pending) |
 | Eggs | After that |
 | New patcher window | Done |
 

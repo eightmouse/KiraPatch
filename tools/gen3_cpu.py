@@ -159,6 +159,12 @@ SYMBOLS: dict[int, GameSymbols] = {
         rng_value=0x03005D80,
         save_block2_ptr=0x03005D90,
         save_block1_ptr=0x03005D8C,
+        try_generate_wild=0x080B4F4C,
+        generate_fishing=0x080B5024,
+        enemy_party=0x02024744,
+        player_party=0x020244EC,
+        repel_var_offset=0x13DE,  # vars[VAR_REPEL_STEP_COUNT - 0x4000] in save block 1
+        sample_land_info=0x08550814,  # Route 101
     ),
 }
 
@@ -355,7 +361,8 @@ class Gen3Cpu:
                       flags: int = 0, fishing_rod: int | None = None, fresh_ram: bool = True,
                       count_instructions: bool = False, repel_steps: int = 0,
                       lead_level: int = 0, map_num: int | None = None,
-                      ram_writes: tuple[tuple[int, bytes], ...] = ()) -> GeneratedMon:
+                      ram_writes: tuple[tuple[int, bytes], ...] = (),
+                      lead: tuple[int, int, int] | None = None) -> GeneratedMon:
         """TryGenerateWildMon(info, area, flags), or GenerateFishingEncounter(info, rod).
 
         The result is gEnemyParty[0]. `commit_state` on the returned object is
@@ -368,14 +375,25 @@ class Gen3Cpu:
         if fresh_ram:
             self.reset_ram()
         self.set_trainer_id(tid, sid)
+        if lead is not None:
+            # A real lead (species, personality, level) built by the game's own
+            # CreateMon, so its ability, gender and nature read back normally.
+            # With two abilities, an even personality selects the first one.
+            species, personality, level = lead
+            self.write_u32(self.sym.rng_value, 0)
+            self.call(self.sym.create_mon, [self.sym.player_party, species, level, USE_RANDOM_IVS,
+                                            1, personality, OT_ID_PLAYER_ID, 0])
         for address, value in ram_writes:  # e.g. game flags such as the Safari Zone flag
             self.write(address, value)
         if map_num is not None:  # gSaveBlock1Ptr->location.mapNum (Unown chambers use it)
             self.write(SAVEBLOCK1_BUFFER + 5, bytes([map_num]))
-        if repel_steps:
+        if repel_steps and lead is None:
             # VAR_REPEL_STEP_COUNT and a healthy, non-egg lead (HP and level live
             # in the unencrypted party extension; the all-zero box data reads as
             # a valid non-egg).
+            repel_at = self.sym.repel_var_address or SAVEBLOCK1_BUFFER + self.sym.repel_var_offset
+            self.write(repel_at, struct.pack('<H', repel_steps))
+        if repel_steps and lead is not None:
             repel_at = self.sym.repel_var_address or SAVEBLOCK1_BUFFER + self.sym.repel_var_offset
             self.write(repel_at, struct.pack('<H', repel_steps))
             self.write(self.sym.player_party + 84, bytes([lead_level]))

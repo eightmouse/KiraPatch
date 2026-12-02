@@ -2124,7 +2124,8 @@ class ThumbAsm:
         self.code = bytearray()
         self.labels: dict[str, int] = {}
         self.fixups: list[tuple[int, str, str]] = []  # (pos, kind, label)
-        self.literals: list[tuple[str, int]] = []
+        self.pending: dict[str, int] = {}  # literals not yet placed, by label
+        self.pool_id = 0
 
     def here(self) -> int:
         return self.origin + len(self.code)
@@ -2154,17 +2155,25 @@ class ThumbAsm:
         self.hw(0xF000, 0xF800)
 
     def ldr_lit(self, rd: int, name: str, value: int) -> None:
-        if name not in dict(self.literals):
-            self.literals.append((name, value & 0xFFFFFFFF))
-        self.fixups.append((len(self.code), f"ldr{rd}", f"lit:{name}"))
+        key = f"lit:{name}#{self.pool_id}"
+        self.pending.setdefault(key, value & 0xFFFFFFFF)
+        self.fixups.append((len(self.code), f"ldr{rd}", key))
         self.hw(0x4800 | (rd << 8))
 
-    def finish(self) -> bytes:
+    def flush_pool(self) -> None:
+        """Place pending literals here. Call only after an unconditional branch or return."""
+        if not self.pending:
+            return
         if len(self.code) % 4:
-            self.hw(0x46C0)  # nop to word-align the literal pool
-        for name, value in self.literals:
-            self.labels[f"lit:{name}"] = self.here()
+            self.hw(0x46C0)
+        for key, value in self.pending.items():
+            self.labels[key] = self.here()
             self.code.extend(value.to_bytes(4, "little"))
+        self.pending.clear()
+        self.pool_id += 1
+
+    def finish(self) -> bytes:
+        self.flush_pool()
         for pos, kind, label in self.fixups:
             target = self.labels[label]
             addr = self.origin + pos
@@ -2454,7 +2463,7 @@ def patch_data_pidloop(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[s
     data[site.pid_site:site.pid_site + PIDLOOP_SITE_SIZE] = build_pidloop_site_patch(
         site, cave + PIDLOOP_HOOK_ENTRY, call_via_r1)
     changes = []
-    if spec.game_code in {"BPRE", "BPGE", "AXVE", "AXPE"}:
+    if spec.game_code in {"BPRE", "BPGE", "AXVE", "AXPE", "BPEE"}:
         changes = patch_wild(data, spec, plan, site)
     return changes + [
         f"0x{site.pid_site:06X}: CreateBoxMon personality -> pidloop hook at 0x{cave:06X} "
@@ -2492,6 +2501,13 @@ def patch_data_pidloop(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[s
 # ---------------------------------------------------------------------------
 
 SPECIES_UNOWN = 0xC9
+WILD_STACK_GAP = 1016  # bytes of the caller's stack the search leaves untouched
+# Lead abilities that add Random() calls to Emerald's wild chain:
+# Static, Intimidate, Synchronize, Magnet Pull, Pressure, Keen Eye, Hustle,
+# Cute Charm, Vital Spirit.
+EMERALD_WILD_ABILITIES = (9, 22, 28, 42, 46, 51, 55, 56, 72)
+ABILITY_SYNCHRONIZE = 28
+EMERALD_LEVEL_ABILITIES = (46, 55, 72)  # Pressure, Hustle, Vital Spirit: one extra level roll
 WILD_MAX_ITERATION_FACTOR = 4  # cap on dry-run attempts, including skipped ones
 
 
@@ -2510,6 +2526,7 @@ class WildSites:
     enemy_party: int       # gEnemyParty (for tooling)
     nature_fn: int | None = None  # PickWildMonNature (RS: Safari Zone adds rolls)
     unown_branch: bool = True     # GenerateWildMon special-cases Unown (FRLG)
+    clone: "EmeraldClone | None" = None  # Emerald: dry-run a relocated copy of the game's code
 
 
 def _bl_targets(data: bytearray, start: int, end: int) -> list[tuple[int, int]]:
@@ -2614,6 +2631,327 @@ def find_wild_sites(data: bytearray, spec: RomSpec, random_target: int) -> WildS
                      random_target, umod, enemy_party, nature_fn, unown_branch)
 
 
+# ---------------------------------------------------------------------------
+# Emerald wild encounters: dry-run a relocated copy of the game's own code.
+#
+# Emerald adds lead-ability rolls all over the chain (Magnet Pull/Static slot
+# picks, Hustle/Vital Spirit/Pressure levels, Keen Eye/Intimidate cancels,
+# Cute Charm gender, Synchronize nature, Safari PokeBlocks). Instead of
+# re-implementing them, the dry-run runs a copy of CreateWildMon,
+# TryGenerateWildMon and GenerateFishingWildMon (contiguous in the ROM)
+# placed in free space. Calls inside the block keep their relative offsets;
+# calls out of it go through long-call veneers; the two PID loops
+# (CreateMonWithNature, CreateMonWithGenderNatureLetter) are replaced by
+# stand-ins that run the same loop and store the PID in gEnemyParty[0]
+# instead of building the Pokemon. gEnemyParty is scratch at that point:
+# the real replay starts with ZeroEnemyPartyMons().
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EmeraldClone:
+    start: int             # CreateWildMon (block start)
+    end: int               # end of GenerateFishingWildMon
+    with_nature: int       # CreateMonWithNature
+    with_gender: int       # CreateMonWithGenderNatureLetter
+    gender_fn: int         # GetGenderFromSpeciesAndPersonality
+    get_mon_data: int      # GetMonData
+    get_mon_ability: int   # GetMonAbility
+    player_party: int      # gPlayerParty
+    safari_flag: int       # GetSafariZoneFlag
+
+
+def find_wild_sites_emerald(data: bytearray, spec: RomSpec, random_target: int) -> WildSites:
+    create_mon = find_create_mon_start(data, canonical_cmp_site(spec).offset)
+    with_nature = create_mon + FIXED_WRAPPER_LAYOUTS[0].start_delta
+    with_gender = create_mon + FIXED_WRAPPER_LAYOUTS[1].start_delta
+    for layout, off in ((FIXED_WRAPPER_LAYOUTS[0], with_nature), (FIXED_WRAPPER_LAYOUTS[1], with_gender)):
+        if not _match_halfwords(data, off, layout.start_sig):
+            raise ValueError("wild: Emerald CreateMon wrappers not where expected.")
+    window = (max(0, with_nature - 0x200000), min(len(data) - 4, with_nature + 0x200000))
+    nature_callers = _bl_callers(data, with_nature, *window)
+    gender_callers = _bl_callers(data, with_gender, *window)
+    if len(nature_callers) != 1 or len(gender_callers) != 1:
+        raise ValueError("wild: expected one wild caller of each CreateMon wrapper.")
+    create_wild = _function_start(data, nature_callers[0], 0x400)
+    if _function_start(data, gender_callers[0], 0x400) != create_wild:
+        raise ValueError("wild: CreateMon wrappers are not called from the same function.")
+    # The Cute Charm call must pass unownLetter 0 (`movs r0,#0; str r0,[sp,#8]`).
+    g = gender_callers[0]
+    if not any(read_halfword(data, o) == 0x2000 and read_halfword(data, o + 2) == 0x9002 for o in range(g - 0x10, g, 2)):
+        raise ValueError("wild: unexpected CreateMonWithGenderNatureLetter arguments.")
+    gender_targets = {t for _, t in _bl_targets(data, with_gender, with_gender + 0x100)}
+    wild_targets = {t for _, t in _bl_targets(data, create_wild, nature_callers[0])}
+    common = sorted((gender_targets & wild_targets) - {random_target})
+    gender_fn = None
+    for t in common:
+        if any(o for o, tt in _bl_targets(data, with_gender, with_gender + 0x100) if tt == t and read_halfword(data, o - 2) == 0x1C21):
+            gender_fn = t  # bl after `adds r1,r4,#0` (personality as the second argument)
+    if gender_fn is None:
+        raise ValueError("wild: could not find GetGenderFromSpeciesAndPersonality.")
+
+    literal = None
+    for pos in range(nature_callers[0], nature_callers[0] - 0x20, -2):
+        hw = read_halfword(data, pos)
+        if (hw & 0xF800) == 0x4800:
+            lit = ((pos + 4) & ~3) + ((hw & 0xFF) << 2)
+            literal = int.from_bytes(data[lit:lit + 4], "little")
+            break
+    if literal is None or not 0x02000000 <= literal < 0x02040000:
+        raise ValueError("wild: could not find gEnemyParty.")
+    enemy_party = literal
+
+    entries = []
+    for c in _bl_callers(data, create_wild, max(0, create_wild - 0x3000), min(len(data) - 4, create_wild + 0x3000)):
+        start = _function_start(data, c, 0x400)
+        entries.append((start, [t for _, t in _bl_targets(data, start, c)]))
+    big = [(st, t) for st, t in entries if len(t) >= 6]
+    if len(big) != 1:
+        raise ValueError("wild: could not identify Emerald TryGenerateWildMon.")
+    try_generate, try_targets = big[0]
+    fish = [(st, t) for st, t in entries if len(t) == 2 and t[1] in try_targets]
+    level = fish[0][1][1] if fish else None
+    water = try_targets[try_targets.index(level) - 1] if level in try_targets else None
+    fish = [(st, t) for st, t in fish if water is not None and water < t[0] < level]
+    if len(fish) != 1:
+        raise ValueError("wild: could not identify Emerald GenerateFishingWildMon.")
+    fishing = fish[0][0]
+    later = sorted(st for st, _ in entries if st > fishing)
+    end = later[0] if later else fishing + 0x40
+    if not create_wild < try_generate < fishing < end or end - create_wild > 0x400:
+        raise ValueError("wild: Emerald wild functions are not contiguous.")
+    # Lead checks used by CreateWildMon's Cute Charm test:
+    #   ldr rX,=gPlayerParty; adds r0,rX,#0; movs r1,#6; bl GetMonData; ...;
+    #   adds r0,rX,#0; bl GetMonAbility
+    get_mon_data = get_mon_ability = player_party = None
+    for off in range(create_wild, nature_callers[0], 2):
+        if read_halfword(data, off) == 0x2106 and get_mon_data is None:  # movs r1,#MON_DATA_SANITY_IS_EGG
+            get_mon_data = decode_thumb_bl_target(data, off + 2)
+            ldr = read_halfword(data, off - 4)
+            if (ldr & 0xF800) == 0x4800:
+                lit = ((off - 4 + 4) & ~3) + ((ldr & 0xFF) << 2)
+                player_party = int.from_bytes(data[lit:lit + 4], "little")
+            nxt = [t for o, t in _bl_targets(data, off + 6, off + 0x16)]
+            get_mon_ability = nxt[0] if nxt else None
+    nature_fn = [t for _, t in _bl_targets(data, create_wild, nature_callers[0])][-1]
+    safari = [t for _, t in _bl_targets(data, nature_fn, nature_fn + 0x10)]
+    if None in (get_mon_data, get_mon_ability, player_party) or not safari:
+        raise ValueError("wild: could not find the Emerald lead/Safari helpers.")
+    repel = try_targets[try_targets.index(level) + 1]
+    clone = EmeraldClone(create_wild, end, with_nature, with_gender, gender_fn,
+                         get_mon_data, get_mon_ability, player_party, safari[0])
+    return WildSites(try_generate, fishing, create_wild, 0, water, 0, level, repel,
+                     random_target, None, enemy_party, None, False, clone)
+
+
+def _clone_external_targets(data: bytearray, clone: EmeraldClone) -> list[int]:
+    targets = []
+    for off, t in _clone_bl_sites(data, clone):
+        if not clone.start <= t < clone.end and t not in (clone.with_nature, clone.with_gender) and t not in targets:
+            targets.append(t)
+    return targets
+
+
+def _clone_literal_words(data: bytearray, clone: EmeraldClone) -> set[int]:
+    words = set()
+    for off in range(clone.start, clone.end, 2):
+        hw = read_halfword(data, off)
+        if (hw & 0xF800) == 0x4800:
+            lit = ((off + 4) & ~3) + ((hw & 0xFF) << 2)
+            if not clone.start <= lit < clone.end:
+                raise ValueError(f"wild: literal at 0x{lit:06X} is outside the cloned block.")
+            words.update((lit, lit + 2))
+    return words
+
+
+def _clone_bl_sites(data: bytearray, clone: EmeraldClone) -> list[tuple[int, int]]:
+    literals = _clone_literal_words(data, clone)
+    out = []
+    off = clone.start
+    while off < clone.end - 2:
+        if off in literals:
+            off += 2
+            continue
+        try:
+            out.append((off, decode_thumb_bl_target(data, off)))
+            off += 4
+        except ValueError:
+            off += 2
+    return out
+
+
+def relocate_clone(data: bytearray, clone: EmeraldClone, base: int, redirect: dict[int, int],
+                   veneers: dict[int, int]) -> bytes:
+    """Copy [start, end) to `base`, re-encoding every BL for its new place."""
+    block = bytearray(data[clone.start:clone.end])
+    literals = _clone_literal_words(data, clone)
+    for off, target in _clone_bl_sites(data, clone):
+        if clone.start <= target < clone.end:
+            new_target = base + (target - clone.start)
+        elif target in redirect:
+            new_target = redirect[target]
+        else:
+            new_target = veneers[target]
+        pos = off - clone.start
+        block[pos:pos + 4] = encode_thumb_bl(base + pos, new_target)
+    # Every short branch must stay inside the block.
+    off = clone.start
+    while off < clone.end - 2:
+        if off in literals:
+            off += 2
+            continue
+        hw = read_halfword(data, off)
+        if (hw & 0xF000) == 0xD000 and (hw & 0x0F00) < 0x0E00:
+            delta = (hw & 0xFF) - (0x100 if hw & 0x80 else 0)
+            target = off + 4 + 2 * delta
+        elif (hw & 0xF800) == 0xE000:
+            delta = (hw & 0x7FF) - (0x800 if hw & 0x400 else 0)
+            target = off + 4 + 2 * delta
+        else:
+            off += 2
+            continue
+        if not clone.start <= target < clone.end:
+            raise ValueError(f"wild: branch at 0x{off:06X} leaves the cloned block.")
+        off += 2
+    return bytes(block)
+
+
+def _emit_clone_eval(a: "ThumbAsm", data: bytearray, wild: WildSites, pid: PidLoopSite,
+                     clone: EmeraldClone, clone_base: int) -> None:
+    try_clone = clone_base + (wild.try_generate - clone.start)
+    fish_clone = clone_base + (wild.fishing - clone.start)
+
+    # eval(frame): run the copied TryGenerateWildMon / GenerateFishingWildMon.
+    a.label("eval")
+    a.hw(0xB5F0, 0xB082, 0x1C07)                           # push {r4-r7,lr}; sub sp,#8; adds r7,r0,#0
+    a.ldr_lit(0, "ime", REG_IME_ADDR)
+    a.hw(0x8801, 0x9100, 0x2100, 0x8001)                   # save IME; IME = 0
+    a.hw(0x9701)                                           # str r7,[sp,#4]
+    a.hw(0x69F8, 0x2801); a.b_cond(COND_NE, "e_eval_fast") # ldr r0,[r7,#28]; path 1 runs the game's code
+    a.hw(0x6838, 0x6879)                                   # r0 = info; r1 = area or rod
+    a.hw(0x693A, 0x2A00); a.b_cond(COND_NE, "fishc")       # kind?
+    a.hw(0x68BA)                                           # r2 = flags
+    a.bl(try_clone)
+    a.b("gotc")
+    a.label("fishc")
+    a.bl(fish_clone)
+    a.hw(0x2001)                                           # fishing always creates a Pokemon
+    a.label("gotc")
+    a.hw(0x0600, 0x2800); a.b_cond(COND_EQ, "skip")        # FALSE: repel / Keen Eye blocked it
+    a.ldr_lit(1, "enemy", wild.enemy_party)
+    a.hw(0x6808)                                           # r0 = PID recorded by the stand-in
+    a.hw(0x0C01, 0x4041, 0x0409, 0x0C09)                   # r1 = (pid >> 16) ^ (pid & 0xFFFF)
+    a.hw(0x68FA, 0x4051, 0x2201, 0x2907)                   # r1 ^= tid ^ sid; r2 = 1; cmp r1,#7
+    a.b_cond(0x8, "done")                                  # bhi done
+    a.hw(0x2202); a.b("done")
+    a.label("skip")
+    a.hw(0x2200)
+    a.label("done")
+    a.ldr_lit(0, "ime", REG_IME_ADDR)
+    a.hw(0x9900, 0x8001)                                   # restore IME
+    a.hw(0x1C10, 0xB002, 0xBCF0, 0xBC02, 0x4708)           # return r2
+    a.flush_pool()
+
+    def mod25_r1() -> None:                                # r1 %= 25 for r1 <= 65656; clobbers r7
+        a.ldr_lit(7, "k2621", 2621)
+        a.hw(0x434F, 0x0C3F)
+        a.hw(0x1BC9, 0x00FF, 0x1BC9, 0x007F, 0x1BC9)
+        a.hw(0x2919)
+        label = f"m{len(a.code)}"
+        a.b_cond(0x3, label)
+        a.hw(0x3919)
+        a.label(label)
+
+    def pid_mod25() -> None:                               # r1 = (r5:r4) % 25; clobbers r7
+        a.hw(0x210B, 0x4369, 0x1909)                       # r1 = high*11 + low
+        a.hw(0x0C0F, 0x0409, 0x0C09)
+        a.hw(0x19C9, 0x007F, 0x19C9, 0x00BF, 0x19C9)
+        mod25_r1()
+
+    # Fast path: step over slot and level, nature = Random() % 25, then PID pairs.
+    a.label("e_eval_fast")
+    a.ldr_lit(1, "rng", pid.rng_value)
+    a.hw(0x6808)
+    a.ldr_lit(2, "mul", LCG_MULTIPLIER)
+    a.ldr_lit(3, "inc", LCG_INCREMENT)
+    a.hw(0x4350, 0x18C0, 0x4350, 0x18C0)                   # slot, level
+    a.hw(0x69F9, 0x2902); a.b_cond(COND_NE, "ef_no_level") # path 2?
+    a.hw(0x4350, 0x18C0)                                   # Hustle/Vital Spirit/Pressure roll
+    a.label("ef_no_level")
+    a.hw(0x2903); a.b_cond(COND_NE, "ef_nature")           # path 3?
+    a.hw(0x4350, 0x18C0, 0x0C01, 0x07C9)                   # Synchronize roll: Random() % 2
+    a.b_cond(COND_NE, "ef_nature")                         # odd: normal nature roll
+    a.hw(0x6A3E)                                           # r6 = lead nature
+    a.b("ef_pid")
+    a.label("ef_nature")
+    a.hw(0x4350, 0x18C0, 0x0C01)                           # nature roll
+    mod25_r1()
+    a.hw(0x1C0E)                                           # r6 = nature
+    a.label("ef_pid")
+    a.hw(0x4350, 0x18C0, 0x0C04, 0x4350, 0x18C0, 0x0C05)
+    pid_mod25()
+    a.hw(0x42B1); a.b_cond(COND_NE, "ef_pid")
+    a.ldr_lit(1, "rng", pid.rng_value)
+    a.hw(0x6008, 0x9F01)                                   # gRngValue = state; r7 = frame
+    a.hw(0x1C28, 0x4060, 0x68F9, 0x4048, 0x2201, 0x2807)   # r0 = hi^lo^(tid^sid); cmp r0,#7
+    a.b_cond(0x8, "done")
+    a.hw(0x2202); a.b("done")
+    a.flush_pool()
+
+    # Stand-in for CreateMonWithNature(mon, species, level, fixedIV, nature):
+    # same Random32() loop on a local copy of the state, PID to gEnemyParty[0].
+    a.label("dry_nature")
+    a.hw(0xB5F0, 0x9E05, 0x0636, 0x0E36)                   # push; r6 = nature
+    a.ldr_lit(1, "rng", pid.rng_value)
+    a.hw(0x6808)
+    a.ldr_lit(2, "mul", LCG_MULTIPLIER)
+    a.ldr_lit(3, "inc", LCG_INCREMENT)
+    a.label("dn_loop")
+    a.hw(0x4350, 0x18C0, 0x0C04, 0x4350, 0x18C0, 0x0C05)   # r4 = low, r5 = high
+    pid_mod25()
+    a.hw(0x42B1); a.b_cond(COND_NE, "dn_loop")
+    a.ldr_lit(1, "rng", pid.rng_value)
+    a.hw(0x6008, 0x042D, 0x432C)                           # gRngValue = state; r4 = pid
+    a.ldr_lit(1, "enemy", wild.enemy_party)
+    a.hw(0x600C, 0xBCF0, 0xBC01, 0x4700)                   # store pid; return
+    a.flush_pool()
+
+    # Stand-in for CreateMonWithGenderNatureLetter(mon, species, level, fixedIV,
+    # gender, nature, 0): real Random() calls, nature then gender, as retail.
+    a.label("dry_gender")
+    a.hw(0xB5F0, 0xB082)                                   # push; sub sp,#8
+    a.hw(0x0409, 0x0C09, 0x9100)                           # [sp] = species
+    a.hw(0x9E08, 0x0636, 0x0E36)                           # r6 = nature
+    a.label("dg_loop")
+    a.bl_label(f"v_{wild.random:x}")
+    a.hw(0x1C04)                                           # r4 = low
+    a.bl_label(f"v_{wild.random:x}")
+    a.hw(0x1C05)                                           # r5 = high
+    pid_mod25()
+    a.hw(0x42B1); a.b_cond(COND_NE, "dg_loop")
+    a.hw(0x9800, 0x0429, 0x4321)                           # r0 = species; r1 = pid
+    a.bl_label(f"v_{clone.gender_fn:x}")
+    a.hw(0x0600, 0x0E00, 0x9907, 0x0609, 0x0E09, 0x4288)   # gender == wanted?
+    a.b_cond(COND_NE, "dg_loop")
+    a.hw(0x042D, 0x432C)                                   # r4 = pid
+    a.ldr_lit(1, "enemy", wild.enemy_party)
+    a.hw(0x600C, 0xB002, 0xBCF0, 0xBC01, 0x4700)           # store pid; return
+    a.flush_pool()
+
+    # Long-call veneers for calls out of the copied block (and the stand-ins).
+    targets = _clone_external_targets(data, clone)
+    for t in (wild.random, clone.gender_fn):
+        if t not in targets:
+            targets.append(t)
+    for t in targets:
+        if len(a.code) % 4:
+            a.hw(0x46C0)
+        a.label(f"v_{t:x}")
+        a.hw(0xB401)                                       # push {r0}
+        a.ldr_lit(0, f"vt_{t:x}", (ROM_EXEC_BASE + t) | 1)
+        a.hw(0x4684, 0xBC01, 0x4760)                       # mov ip,r0; pop {r0}; bx ip
+
+
 def _displaced(data: bytearray, start: int, length: int) -> bytes:
     """Prologue bytes moved into the hook; must not depend on their address."""
     for off in range(start, start + length, 2):
@@ -2635,8 +2973,10 @@ def _entry_patch(entry: int, target: int) -> bytes:
     return bytes(out)
 
 
-def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSite, attempts: int) -> tuple[bytes, int, int]:
-    """Returns (code, TryGenerateWildMon stub offset, fishing stub offset)."""
+def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSite, attempts: int,
+                    clone_base: int = 0) -> tuple[bytes, int, int, dict[str, int]]:
+    """Returns (code, TryGenerateWildMon stub, fishing stub, labels)."""
+    clone = wild.clone
     try_len = len(_entry_patch(wild.try_generate, 0))
     fish_len = len(_entry_patch(wild.fishing, 0))
     a = ThumbAsm(cave)
@@ -2652,23 +2992,76 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     # Entry stubs: run the search, then the displaced prologue, then resume.
     for kind, entry, length in ((0, wild.try_generate, try_len), (1, wild.fishing, fish_len)):
         a.label(f"stub{kind}")
+        # Leave WILD_STACK_GAP bytes below the caller's stack untouched: the real
+        # replay builds the nickname in a stack buffer and copies its trailing
+        # bytes, so the search must not change what lies there.
+        a.hw(0xB0FF, 0xB0FF)                               # sub sp,#508 (twice)
         a.hw(0xB507)                                       # push {r0,r1,r2,lr}
         if kind == 1:
             a.hw(0x2200)                                   # movs r2,#0 (no repel check)
         a.hw(0x2300 | kind)                                # movs r3,#kind
         a.bl_label("search")
         a.hw(0xBC0F, 0x469E)                               # pop {r0-r3}; mov lr,r3
+        a.hw(0xB07F, 0xB07F)                               # add sp,#508 (twice)
         for off in range(0, length, 2):
             a.hw(read_halfword(data, entry + off))
         _displaced(data, entry, length)
         a.ldr_lit(3, f"resume{kind}", fn(entry + length))
         a.hw(0x4718)                                       # bx r3
+        a.flush_pool()
 
     # search(info, area_or_rod, flags, kind). Frame: [0]info [4]area [8]flags
-    # [12]tid^sid [16]kind [20]start scanline [24]s0 [28]slot/level needed
+    # [12]tid^sid [16]kind [20]start scanline [24]s0 [28]path [32]lead nature
     a.label("search")
-    a.hw(0xB5F0, 0xB088)                                   # push {r4-r7,lr}; sub sp,#32
+    a.hw(0xB5F0, 0xB08A)                                   # push {r4-r7,lr}; sub sp,#40
     a.hw(0x9000, 0x9101, 0x9202, 0x9304)                   # str r0-r3 -> [sp,#0/4/8/16]
+    if clone is not None:
+        # [28] = 1 when the game's own code must be dry-run: an active repel,
+        # the Safari Zone, an area without a slot roll, or a non-egg lead whose
+        # ability adds rolls. Otherwise the chain is slot, level, nature, PID,
+        # exactly as in FireRed, and the fast path is exact.
+        a.hw(0x2501)                                       # movs r5,#1
+        a.hw(0x9804, 0x2800); a.b_cond(COND_NE, "e_norepel")   # fishing: no repel, any area
+        a.hw(0x9801, 0x2802); a.b_cond(0x8, "ns_done")         # area > 2: no slot roll
+        a.hw(0x9802, 0x2101, 0x4208); a.b_cond(COND_EQ, "e_norepel")  # flags & WILD_CHECK_REPEL?
+        a.hw(0x2000)
+        call("repel", wild.repel)
+        a.hw(0x0600, 0x2800); a.b_cond(COND_EQ, "ns_done")     # repel active
+        a.label("e_norepel")
+        call("safari", clone.safari_flag)
+        a.hw(0x0600, 0x2800); a.b_cond(COND_NE, "ns_done")     # Safari Zone
+        a.ldr_lit(0, "party", clone.player_party)
+        a.hw(0x2106)                                       # movs r1,#MON_DATA_SANITY_IS_EGG
+        call("getmondata", clone.get_mon_data)
+        a.hw(0x2800); a.b_cond(COND_NE, "e_fast")          # egg lead: abilities ignored
+        a.ldr_lit(0, "party", clone.player_party)
+        call("getability", clone.get_mon_ability)
+        a.hw(0x0600, 0x0E00)                               # r0 &= 0xFF
+        a.hw(0x2800 | ABILITY_SYNCHRONIZE); a.b_cond(COND_EQ, "e_sync")
+        for ability in EMERALD_LEVEL_ABILITIES:
+            a.hw(0x2800 | ability); a.b_cond(COND_EQ, "e_level")
+        for ability in EMERALD_WILD_ABILITIES:
+            a.hw(0x2800 | ability); a.b_cond(COND_EQ, "ns_done")
+        a.label("e_fast")
+        a.hw(0x2500)                                       # path 0: slot, level, nature, PID
+        a.b("ns_done")
+        a.label("e_level")
+        a.hw(0x2502)                                       # path 2: one extra level roll
+        a.b("ns_done")
+        a.label("e_sync")                                  # path 3: Synchronize
+        a.ldr_lit(0, "party", clone.player_party)
+        a.hw(0x2100)                                       # movs r1,#MON_DATA_PERSONALITY
+        call("getmondata", clone.get_mon_data)
+        a.hw(0x0404, 0x0C24, 0x0C05)                       # r4 = low, r5 = high
+        a.hw(0x210B, 0x4369, 0x1909, 0x0C0F, 0x0409, 0x0C09)
+        a.hw(0x19C9, 0x007F, 0x19C9, 0x00BF, 0x19C9)       # r1 = pid reduced mod 25 (partial)
+        a.ldr_lit(7, "k2621", 2621)
+        a.hw(0x434F, 0x0C3F, 0x1BC9, 0x00FF, 0x1BC9, 0x007F, 0x1BC9, 0x2919)
+        a.b_cond(0x3, "e_sync_mod")
+        a.hw(0x3919)
+        a.label("e_sync_mod")
+        a.hw(0x9108, 0x2503)                               # [32] = lead nature; path 3
+        a.b("ns_done")
     # [28] = 1 if slot and level matter: an active repel, an Unown slot, or an
     # area TryGenerateWildMon handles without a slot roll.
     a.hw(0x2501, 0x9802, 0x2801); a.b_cond(COND_NE, "no_repel_flag")
@@ -2738,7 +3131,13 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.label("store")
     a.ldr_lit(1, "rng", pid.rng_value)
     a.hw(0x600E)                                           # str r6,[r1]
-    a.hw(0xB008, 0xBCF0, 0xBC01, 0x4700)                   # add sp,#32; pop {r4-r7}; pop {r0}; bx r0
+    a.hw(0xB00A, 0xBCF0, 0xBC01, 0x4700)                   # add sp,#40; pop {r4-r7}; pop {r0}; bx r0
+    a.flush_pool()
+
+    if clone is not None:
+        _emit_clone_eval(a, data, wild, pid, clone, clone_base)
+        code = a.finish()
+        return code, a.labels["stub0"], a.labels["stub1"], dict(a.labels)
 
     # eval(frame): one dry-run attempt from the current gRngValue.
     # Returns 0 skipped (repel/Unown), 1 not shiny, 2 shiny, and leaves
@@ -2838,23 +3237,42 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.hw(0x1C10)                                           # adds r0,r2,#0
     a.hw(0xB002, 0xBCF0, 0xBC02, 0x4708)                   # add sp,#8; pop {r4-r7}; pop {r1}; bx r1
     code = a.finish()
-    return code, a.labels["stub0"], a.labels["stub1"]
+    return code, a.labels["stub0"], a.labels["stub1"], dict(a.labels)
 
 
 def patch_wild(data: bytearray, spec: RomSpec, plan: OddsPlan, pid: PidLoopSite) -> list[str]:
-    wild = find_wild_sites(data, spec, pid.random_target)
+    if spec.game_code == "BPEE":
+        wild = find_wild_sites_emerald(data, spec, pid.random_target)
+    else:
+        wild = find_wild_sites(data, spec, pid.random_target)
+    clone = wild.clone
     size = len(build_wild_hook(0, data, wild, pid, plan.reroll_attempts)[0])
-    cave = find_free_space(data, size)
-    code, stub_try, stub_fish = build_wild_hook(cave, data, wild, pid, plan.reroll_attempts)
+    clone_size = (clone.end - clone.start) if clone else 0
+    cave = find_free_space(data, size + clone_size + 8)
+    clone_base = (cave + size + 3) & ~3
+    code, stub_try, stub_fish, labels = build_wild_hook(cave, data, wild, pid, plan.reroll_attempts, clone_base)
+    if len(code) != size:
+        raise ValueError("wild: hook size changed between passes.")
+    block = b""
+    if clone is not None:
+        block = relocate_clone(
+            data, clone, clone_base,
+            redirect={clone.with_nature: labels["dry_nature"], clone.with_gender: labels["dry_gender"]},
+            veneers={t: labels[f"v_{t:x}"] for t in _clone_external_targets(data, clone)},
+        )
     try_patch = _entry_patch(wild.try_generate, stub_try)
     fish_patch = _entry_patch(wild.fishing, stub_fish)
     data[cave:cave + len(code)] = code
+    if block:
+        data[clone_base:clone_base + len(block)] = block
     data[wild.try_generate:wild.try_generate + len(try_patch)] = try_patch
     data[wild.fishing:wild.fishing + len(fish_patch)] = fish_patch
+    detail = "; nature via PickWildMonNature" if wild.nature_fn else ""
+    if clone is not None:
+        detail = f"; dry-runs a copy of 0x{clone.start:06X}-0x{clone.end:06X} at 0x{clone_base:06X}"
     return [
-        f"0x{wild.try_generate:06X}/0x{wild.fishing:06X}: TryGenerateWildMon / GenerateFishingEncounter "
-        f"-> wild hook at 0x{cave:06X} ({len(code)} bytes; up to {plan.reroll_attempts} attempts"
-        f"{'; nature via PickWildMonNature' if wild.nature_fn else ''})",
+        f"0x{wild.try_generate:06X}/0x{wild.fishing:06X}: TryGenerateWildMon / fishing "
+        f"-> wild hook at 0x{cave:06X} ({len(code)} bytes; up to {plan.reroll_attempts} attempts{detail})",
     ]
 
 

@@ -1,7 +1,6 @@
 # Wild Encounter (Method H) Validation
 
-Wild Pokemon are generated as one chain. This covers FireRed, LeafGreen,
-Ruby and Sapphire; Emerald (which adds ability-based rolls) is next.
+Wild Pokemon are generated as one chain. This covers all five games.
 Starters, gifts and legendaries are in [Method 1 validation](METHOD1_VALIDATION.md).
 
 ## The vanilla chain
@@ -27,6 +26,19 @@ the Safari Zone that is `Random() % 25`. In the Safari Zone it usually
 shuffles the natures first (about 300 extra `Random()` calls) to match the
 PokeBlock in use. There is no Unown branch. Feebas on Route 119 and mass
 outbreaks create their Pokemon through their own paths.
+
+Emerald (pret `pokeemerald`) adds rolls that depend on the lead Pokemon
+(`gPlayerParty[0]`, ignored if it is an egg):
+
+| Lead ability | Extra rolls |
+|---|---|
+| Magnet Pull (land), Static (land, water) | `Random() % 2`, then a slot among Steel / Electric matches |
+| Hustle, Vital Spirit, Pressure | `Random() % 2` after the level roll (max level on 0) |
+| Keen Eye, Intimidate | `Random() % 2` can cancel the encounter (lead level > 5, wild level <= lead - 5) |
+| Cute Charm | `Random() % 3`; on a pass the PID loop also matches the opposite gender |
+| Synchronize | `Random() % 2`; on 0 the lead's nature is used without a nature roll |
+
+The Safari Zone PokeBlock shuffle is the same as Ruby/Sapphire.
 
 ## Why the whole chain is rerolled
 
@@ -56,8 +68,23 @@ The hook runs at the entry of `TryGenerateWildMon` and
    same scanline wait as Method 1), and the original function then runs
    unchanged.
 
+Emerald: when an active repel, the Safari Zone or a lead ability with extra
+rolls is involved, each attempt runs a relocated copy of the game's own
+`CreateWildMon`, `TryGenerateWildMon` and `GenerateFishingWildMon` (they are
+contiguous in the ROM). Calls out of the copy go through long-call veneers,
+and the two PID loops are replaced by stand-ins that run the same loop and
+store the PID in `gEnemyParty[0]`, which the real replay clears first. So all
+ability rolls come from the game's own code, in its order. Synchronize and the
+level abilities, which only add a fixed roll, and leads without a relevant
+ability use the fast path instead.
+
+All games: the search moves the stack pointer 1016 bytes down before doing
+anything. The replay builds the nickname in a stack buffer and stores its
+trailing bytes, so the search must leave that part of the stack as vanilla
+would.
+
 Not boosted yet: Unown in the Tanoby chambers (FRLG), Feebas and mass
-outbreaks (RS). They stay exactly vanilla.
+outbreaks (RS, Emerald). They stay exactly vanilla.
 
 ## CPU sweeps
 
@@ -126,8 +153,7 @@ the encounter at vanilla's point in the frame. The samples are small.
 
 ## Still open
 
-- Emerald (Synchronize, Cute Charm, Static, Magnet Pull and level-boosting
-  abilities add rolls).
+- Emerald gameplay checks.
 - An unpatched Ruby baseline for the Method 1/2/4 mix.
 - Unown in the Tanoby chambers; Feebas and mass outbreaks.
 - Rock Smash and Sweet Scent go through `TryGenerateWildMon` and are covered

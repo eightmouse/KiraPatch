@@ -329,7 +329,8 @@ def lcg_distance(start: int, target: int) -> int:
 
 def sweep_wild(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed: int,
                max_failures: int = 20, repel_lead_level: int = 0, table: int | None = None,
-               area: int = 0, rod: int | None = None, map_num: int | None = None) -> dict:
+               area: int = 0, rod: int | None = None, map_num: int | None = None,
+               lead: tuple[int, int, int] | None = None, flags_override: int | None = None) -> dict:
     """Wild encounters (Method H) on the ROM's sample land table.
 
     For each encounter: the patched Pokemon must be byte-identical to vanilla
@@ -345,13 +346,15 @@ def sweep_wild(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed: i
     failures: list[dict] = []
     shinies = rerolled = vanilla_shiny = checked = blocked = 0
     repel = dict(repel_steps=100, lead_level=repel_lead_level) if repel_lead_level else {}
-    where = dict(info=table, area=area, fishing_rod=rod, map_num=map_num)
+    where = dict(info=table, area=area, fishing_rod=rod, map_num=map_num, lead=lead)
     max_distance = 0
     started = time.perf_counter()
     for i in range(seeds):
         seed = picker.getrandbits(32)
         tid, sid = picker.getrandbits(16), picker.getrandbits(16)
         flags = i % 2 if rod is None else 0
+        if flags_override is not None and rod is None:
+            flags = flags_override if i % 2 else 0
         mon = patched.generate_wild(seed=seed, tid=tid, sid=sid, flags=flags, **repel, **where)
         checked += 1
         problems = []
@@ -418,6 +421,7 @@ def sweep_wild(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed: i
         'rate_consistent_with_plan': lo <= target <= hi,
         'rerolled': rerolled,
         'repel_lead_level': repel_lead_level or None,
+        'lead': list(lead) if lead else None,
         'no_encounter_repel_blocked': blocked,
         'vanilla_already_shiny': vanilla_shiny,
         'max_rng_distance': max_distance,
@@ -449,6 +453,9 @@ def main() -> int:
     ap.add_argument('--area', type=int, default=0, help='wild: 0 land, 1 water, 2 rocks')
     ap.add_argument('--rod', type=int, help='wild: fish with this rod (0 old, 1 good, 2 super)')
     ap.add_argument('--map-num', type=int, help='wild: current map number (Unown chambers need it)')
+    ap.add_argument('--lead', type=int, nargs=3, metavar=('SPECIES', 'PID', 'LEVEL'),
+                    help='wild: lead Pokemon built with CreateMon (e.g. 63 0 20 = Synchronize Abra)')
+    ap.add_argument('--flags', type=int, help='wild: TryGenerateWildMon flags for odd encounters (default 1)')
     args = ap.parse_args()
 
     clean = args.rom.read_bytes()
@@ -461,7 +468,9 @@ def main() -> int:
         report = sweep_wild(patched, vanilla, plan, args.seeds, args.rng_seed,
                             repel_lead_level=args.repel_lead_level,
                             table=int(args.table, 0) if args.table else None,
-                            area=args.area, rod=args.rod, map_num=args.map_num)
+                            area=args.area, rod=args.rod, map_num=args.map_num,
+                            lead=tuple(args.lead) if args.lead else None,
+                            flags_override=args.flags)
         report['patch_changes'] = changes
     elif args.patch_odds is None:
         report = sweep_vanilla(vanilla, args.seeds, args.rng_seed, tuple(args.species), args.level)
