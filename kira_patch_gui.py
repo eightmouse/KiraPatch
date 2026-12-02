@@ -1,917 +1,241 @@
 #!/usr/bin/env python3
+"""KiraPatch desktop window.
+
+The interface is plain HTML/CSS/JS (assets/ui/index.html) shown in a native
+window through pywebview, which uses the Edge WebView2 runtime built into
+Windows 10/11. This file is the Python side: it inspects ROMs, patches them
+with shiny_patcher and remembers a couple of preferences.
+"""
 from __future__ import annotations
 
-import contextlib
+import base64
 import ctypes
-import io
+import json
+import os
+import subprocess
 import sys
 import threading
-from ctypes import wintypes
+import zlib
 from pathlib import Path
-from queue import Empty, Queue
 
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+import webview
+from webview.dom import DOMEventHandler
 
-from shiny_patcher import patch_rom
+import shiny_patcher as sp
 
+APP_VERSION = "3.0 preview"
+# The next-generation hook. Wild encounters are not covered yet (see README).
+PATCH_MODE = "pidloop"
+MAX_ROM_BYTES = 32 * 1024 * 1024
+ROM_SUFFIXES = {".gba", ".rom"}
 
-ODDS_PRESETS = (
-    "8192",
-    "4096",
-    "2048",
-    "1024",
-    "512",
-    "256",
-    "128",
-    "64",
-    "32",
-    "16",
-    "Custom",
-)
-
-COLORS = {
-    "bg": "#081321",
-    "card": "#0D1D33",
-    "card_alt": "#142942",
-    "field": "#10233A",
-    "border": "#1B395C",
-    "accent": "#2E86D6",
-    "accent_active": "#1F5D94",
-    "titlebar": "#0B1626",
-    "title_button_hover": "#1B395C",
-    "title_close_hover": "#8F3340",
-    "text": "#EEF5FF",
-    "muted": "#9DB4D1",
+GAMES = {
+    "AXVE": ("ruby", "Ruby"),
+    "AXPE": ("sapphire", "Sapphire"),
+    "BPEE": ("emerald", "Emerald"),
+    "BPRE": ("firered", "FireRed"),
+    "BPGE": ("leafgreen", "LeafGreen"),
 }
-
-WINDOW_SIZE = "920x620"
-FILES_HEIGHT = 196
-LIVE_LOG_HEIGHT = 188
-CORNER_RADIUS = 18
-GWL_STYLE = -16
-DWMWA_USE_IMMERSIVE_DARK_MODE_OLD = 19
-DWMWA_USE_IMMERSIVE_DARK_MODE = 20
-DWMWA_BORDER_COLOR = 34
-DWMWA_CAPTION_COLOR = 35
-DWMWA_TEXT_COLOR = 36
-WS_CAPTION = 0x00C00000
-WS_THICKFRAME = 0x00040000
-WS_MAXIMIZEBOX = 0x00010000
-WS_MINIMIZEBOX = 0x00020000
-WS_SYSMENU = 0x00080000
-SWP_NOSIZE = 0x0001
-SWP_NOMOVE = 0x0002
-SWP_NOZORDER = 0x0004
-SWP_NOACTIVATE = 0x0010
-SWP_FRAMECHANGED = 0x0020
+WINDOW_BG = {"light": "#FFFFFF", "dark": "#141417"}
 
 
-def resource_path(name: str) -> Path:
+def resource_path(*parts: str) -> Path:
     base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    candidates = (
-        base / "assets" / name,
-        base / name,
-        Path(__file__).resolve().parent / "assets" / name,
-        Path(__file__).resolve().parent / name,
-    )
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
-    return candidates[0]
+    return base.joinpath("assets", *parts)
 
 
-def colorref_from_hex(hex_color: str) -> int:
-    value = hex_color.lstrip("#")
-    red = int(value[0:2], 16)
-    green = int(value[2:4], 16)
-    blue = int(value[4:6], 16)
-    return red | (green << 8) | (blue << 16)
+def settings_path() -> Path:
+    root = Path(os.environ.get("APPDATA") or Path.home())
+    return root / "KiraPatch" / "settings.json"
 
 
-class ThemedScrollbar(tk.Canvas):
-    def __init__(self, parent: tk.Misc, command: object, width: int = 12) -> None:
-        super().__init__(
-            parent,
-            width=width,
-            bg=COLORS["field"],
-            highlightthickness=0,
-            bd=0,
-            relief="flat",
-            takefocus=0,
-            cursor="hand2",
+def load_settings() -> dict:
+    try:
+        return json.loads(settings_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(settings: dict) -> None:
+    path = settings_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def region_of(spec: sp.RomSpec) -> str:
+    name = spec.name
+    if "(" in name and ")" in name:
+        return name[name.index("(") + 1:name.index(")")]
+    return ""
+
+
+def inspect_rom(path: Path) -> dict:
+    """Describe a file for the ROM list. Never raises."""
+    item = {"path": str(path), "title": path.name, "meta": "", "game": "", "supported": False, "message": ""}
+    try:
+        if path.suffix.lower() not in ROM_SUFFIXES:
+            item["meta"] = "Not a .gba file"
+            item["message"] = "Only .gba or .rom files can be patched."
+            return item
+        size = path.stat().st_size
+        if size > MAX_ROM_BYTES:
+            item["meta"] = "Too large for a GBA ROM"
+            return item
+        crc = zlib.crc32(path.read_bytes()) & 0xFFFFFFFF
+    except OSError as exc:
+        item["meta"] = "Can't read file"
+        item["message"] = str(exc)
+        return item
+    spec = sp.ROM_SPECS_BY_CRC.get(crc)
+    if spec is None:
+        item["meta"] = f"Unknown CRC 0x{crc:08X}"
+        item["message"] = "Only clean, unmodified ROMs can be patched."
+        return item
+    key, title = GAMES.get(spec.game_code, ("", spec.name))
+    item.update(title=title, game=key, supported=True,
+                meta=f"{region_of(spec)} · Rev {spec.revision}", message=path.name)
+    return item
+
+
+def patch_one(path: Path, odds: int) -> dict:
+    """Patch one ROM to a new file next to it. Returns a result for the UI."""
+    try:
+        data = bytearray(path.read_bytes())
+        spec = sp.ROM_SPECS_BY_CRC.get(zlib.crc32(data) & 0xFFFFFFFF)
+        if spec is None:
+            return {"ok": False, "error": "This isn't a supported clean ROM."}
+        plan = sp.build_odds_plan(int(odds), PATCH_MODE)
+        sp.patch_data(data, spec, plan)
+        output = sp.unique_output_path(sp.default_output_path(path, int(odds)))
+        if output.resolve() == path.resolve():
+            return {"ok": False, "error": "Refusing to overwrite the original ROM."}
+        output.write_bytes(data)
+        return {"ok": True, "output": str(output), "output_name": output.name}
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+class Api:
+    """Methods the page calls through window.pywebview.api."""
+
+    def __init__(self, startup: list[Path]) -> None:
+        self._window: webview.Window | None = None
+        self._settings = load_settings()
+        self._startup = startup
+        self._lock = threading.Lock()
+
+    def get_info(self) -> dict:
+        logo = resource_path("logo.png")
+        logo_uri = ""
+        if logo.exists():
+            logo_uri = "data:image/png;base64," + base64.b64encode(logo.read_bytes()).decode("ascii")
+        return {
+            "version": APP_VERSION,
+            "games": "Ruby · Sapphire · Emerald · FireRed · LeafGreen",
+            "theme": self._settings.get("theme"),
+            "odds": self._settings.get("odds", 64),
+            "logo": logo_uri,
+            "startup": [inspect_rom(p) for p in self._startup],
+        }
+
+    def pick_files(self) -> list[dict]:
+        if self._window is None:
+            return []
+        start = self._settings.get("last_folder", "")
+        chosen = self._window.create_file_dialog(
+            webview.FileDialog.OPEN,
+            directory=start if start and Path(start).is_dir() else "",
+            allow_multiple=True,
+            file_types=("GBA ROMs (*.gba;*.rom)", "All files (*.*)"),
         )
-        self._command = command
-        self._first = 0.0
-        self._last = 1.0
-        self._thumb = self.create_rectangle(0, 0, width, 0, fill=COLORS["card_alt"], outline=COLORS["card_alt"])
-        self.bind("<Configure>", self._redraw, add="+")
-        self.bind("<Button-1>", self._jump, add="+")
-        self.bind("<B1-Motion>", self._drag, add="+")
+        if not chosen:
+            return []
+        paths = [Path(p) for p in chosen]
+        self._settings["last_folder"] = str(paths[0].parent)
+        save_settings(self._settings)
+        return [inspect_rom(p) for p in paths]
+
+    def inspect(self, paths: list[str]) -> list[dict]:
+        return [inspect_rom(Path(p)) for p in paths]
+
+    def patch(self, path: str, odds: int) -> dict:
+        with self._lock:
+            return patch_one(Path(path), odds)
+
+    def set_theme(self, theme: str) -> None:
+        if theme in WINDOW_BG:
+            self._settings["theme"] = theme
+            save_settings(self._settings)
+            apply_title_bar(self._window, theme)
+
+    def set_odds(self, odds: int) -> None:
+        self._settings["odds"] = int(odds)
+        save_settings(self._settings)
+
+    def show_in_folder(self, path: str) -> None:
+        target = Path(path)
+        if sys.platform == "win32" and target.exists():
+            subprocess.Popen(["explorer", "/select,", str(target)])
+        elif target.parent.exists():
+            webbrowser_open(target.parent)
+
+
+def webbrowser_open(folder: Path) -> None:
+    import webbrowser
+    webbrowser.open(folder.as_uri())
+
+
+def apply_title_bar(window: webview.Window | None, theme: str) -> None:
+    """Match the Windows title bar to the page theme (Windows 10 20H1+ / 11)."""
+    if window is None or sys.platform != "win32":
+        return
+    try:
+        hwnd = window.native.Handle.ToInt32()
+        dark = ctypes.c_int(1 if theme == "dark" else 0)
+        for attribute in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (new, old)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(dark), ctypes.sizeof(dark)) == 0:
+                break
+        caption = ctypes.c_int(int(WINDOW_BG[theme][5:7] + WINDOW_BG[theme][3:5] + WINDOW_BG[theme][1:3], 16))
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption), ctypes.sizeof(caption))  # caption colour
+    except Exception:
+        pass
+
+
+def on_loaded(window: webview.Window, api: Api) -> None:
+    def on_drop(event: dict) -> None:
+        files = (event.get("dataTransfer") or {}).get("files") or []
+        paths = [f.get("pywebviewFullPath") for f in files if f.get("pywebviewFullPath")]
+        if paths:
+            items = [inspect_rom(Path(p)) for p in paths]
+            window.evaluate_js(f"KP.addInspected({json.dumps(items)})")
+
+    window.dom.document.events.drop += DOMEventHandler(on_drop, True, True)
+    theme = api._settings.get("theme")
+    if theme:
+        apply_title_bar(window, theme)
 
-    def set(self, first: str | float, last: str | float) -> None:
-        self._first = float(first)
-        self._last = float(last)
-        self._redraw()
-
-    def _redraw(self, _event: tk.Event | None = None) -> None:
-        width = max(self.winfo_width(), 12)
-        height = max(self.winfo_height(), 1)
-        if self._last - self._first >= 0.999:
-            self.coords(self._thumb, 0, 0, 0, 0)
-            return
-        thumb_height = max(28.0, (self._last - self._first) * height)
-        top = min(height - thumb_height, max(0.0, self._first * height))
-        bottom = top + thumb_height
-        self.coords(self._thumb, 2, top + 2, width - 2, bottom - 2)
-
-    def _jump(self, event: tk.Event) -> None:
-        self._move_to(event.y)
-
-    def _drag(self, event: tk.Event) -> None:
-        self._move_to(event.y)
-
-    def _move_to(self, y: int) -> None:
-        height = max(self.winfo_height(), 1)
-        span = self._last - self._first
-        target = (y / height) - (span / 2.0)
-        target = max(0.0, min(1.0 - span, target))
-        self._command("moveto", target)
-
-
-
-
-class RoundedButton(tk.Canvas):
-    def __init__(self, parent: tk.Misc, text: str, command: object, *, fill: str, hover_fill: str, text_fill: str, height: int = 44, radius: int = 16) -> None:
-        super().__init__(
-            parent,
-            height=height,
-            bg=parent.cget("bg"),
-            highlightthickness=0,
-            bd=0,
-            relief="flat",
-            takefocus=0,
-            cursor="hand2",
-        )
-        self._text = text
-        self._command = command
-        self._fill = fill
-        self._hover_fill = hover_fill
-        self._text_fill = text_fill
-        self._current_fill = fill
-        self._radius = radius
-        self._state = tk.NORMAL
-        self.bind("<Configure>", self._redraw, add="+")
-        self.bind("<Enter>", self._on_enter, add="+")
-        self.bind("<Leave>", self._on_leave, add="+")
-        self.bind("<Button-1>", self._on_click, add="+")
-
-    def configure(self, cnf: dict | None = None, **kwargs: object) -> tuple[str, ...] | None:
-        options = dict(cnf or {})
-        options.update(kwargs)
-        if "text" in options:
-            self._text = str(options.pop("text"))
-        if "bg" in options:
-            self._fill = str(options.pop("bg"))
-            self._current_fill = self._fill
-        if "activebackground" in options:
-            self._hover_fill = str(options.pop("activebackground"))
-        if "fg" in options:
-            self._text_fill = str(options.pop("fg"))
-        if "activeforeground" in options:
-            options.pop("activeforeground")
-        if "state" in options:
-            self._state = str(options.pop("state"))
-        result = super().configure(**options) if options else None
-        self._redraw()
-        return result
-
-    config = configure
-
-    def _rounded_rect(self, x1: float, y1: float, x2: float, y2: float, radius: float, *, fill: str) -> None:
-        radius = max(1.0, min(radius, (x2 - x1) / 2.0, (y2 - y1) / 2.0))
-        self.create_arc(x1, y1, x1 + radius * 2, y1 + radius * 2, start=90, extent=90, fill=fill, outline=fill)
-        self.create_arc(x2 - radius * 2, y1, x2, y1 + radius * 2, start=0, extent=90, fill=fill, outline=fill)
-        self.create_arc(x1, y2 - radius * 2, x1 + radius * 2, y2, start=180, extent=90, fill=fill, outline=fill)
-        self.create_arc(x2 - radius * 2, y2 - radius * 2, x2, y2, start=270, extent=90, fill=fill, outline=fill)
-        self.create_rectangle(x1 + radius, y1, x2 - radius, y2, fill=fill, outline=fill)
-        self.create_rectangle(x1, y1 + radius, x2, y2 - radius, fill=fill, outline=fill)
-
-    def _redraw(self, _event: tk.Event | None = None) -> None:
-        self.delete("all")
-        width = max(self.winfo_width(), 38)
-        height = max(self.winfo_height(), 36)
-        fill = self._current_fill if self._state != tk.DISABLED else COLORS["card_alt"]
-        self._rounded_rect(0, 0, width, height, self._radius, fill=fill)
-        self.create_text(width / 2, height / 2, text=self._text, fill=self._text_fill, font=("Segoe UI Semibold", 11))
-
-    def _rounded_rect(self, x1: float, y1: float, x2: float, y2: float, radius: float, *, fill: str) -> None:
-        radius = max(1.0, min(radius, (x2 - x1) / 2.0, (y2 - y1) / 2.0))
-        self.create_arc(x1, y1, x1 + radius * 2, y1 + radius * 2, start=90, extent=90, fill=fill, outline=fill)
-        self.create_arc(x2 - radius * 2, y1, x2, y1 + radius * 2, start=0, extent=90, fill=fill, outline=fill)
-        self.create_arc(x1, y2 - radius * 2, x1 + radius * 2, y2, start=180, extent=90, fill=fill, outline=fill)
-        self.create_arc(x2 - radius * 2, y2 - radius * 2, x2, y2, start=270, extent=90, fill=fill, outline=fill)
-        self.create_rectangle(x1 + radius, y1, x2 - radius, y2, fill=fill, outline=fill)
-        self.create_rectangle(x1, y1 + radius, x2, y2 - radius, fill=fill, outline=fill)
-
-    def _on_enter(self, _event: tk.Event) -> None:
-        if self._state == tk.DISABLED:
-            return
-        self._current_fill = self._hover_fill
-        self._redraw()
-
-    def _on_leave(self, _event: tk.Event) -> None:
-        self._current_fill = self._fill
-        self._redraw()
-
-    def _on_click(self, _event: tk.Event) -> None:
-        if self._state == tk.DISABLED:
-            return
-        self._command()
-
-
-class KiraPatchApp:
-    def __init__(self, root: tk.Tk, startup_paths: list[Path]) -> None:
-        self.root = root
-        self.root.title("KiraPatch")
-        self.root.geometry(WINDOW_SIZE)
-        self.root.resizable(False, False)
-        self.root.configure(bg=COLORS["bg"])
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(0, weight=1)
-
-        self.paths: list[Path] = []
-        self.worker: threading.Thread | None = None
-        self.log_queue: Queue[tuple[str, object]] = Queue()
-        self.odds_choice = tk.StringVar(value="256")
-        self.custom_odds = tk.StringVar(value="256")
-
-        self.file_count_text = tk.StringVar(value="No ROMs selected")
-
-        self._icon_image: tk.PhotoImage | None = None
-        self._logo_image: tk.PhotoImage | None = None
-        self._hwnd: int | None = None
-        self._drag_offset = (0, 0)
-
-        self.file_buttons: list[tk.Button] = []
-        self.patch_button: tk.Button | None = None
-        self.log_text: tk.Text | None = None
-        self.odds_combo: ttk.Combobox | None = None
-        self.custom_entry: tk.Entry | None = None
-        self.file_list: tk.Listbox | None = None
-
-        self._configure_theme()
-        self._set_icon()
-        self._build_ui()
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-
-        if startup_paths:
-            self.add_paths(startup_paths)
-
-        self._sync_custom_odds_state()
-        self._set_busy(False)
-        self._append_log("KiraPatch ready. Auto mode uses canonical shiny generation.\n")
-        self.root.after(100, self._poll_log_queue)
-
-    def _configure_theme(self) -> None:
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-
-        style.configure(
-            "App.TCombobox",
-            padding=7,
-            foreground=COLORS["text"],
-            fieldbackground=COLORS["field"],
-            background=COLORS["field"],
-            bordercolor=COLORS["border"],
-            lightcolor=COLORS["border"],
-            darkcolor=COLORS["border"],
-            arrowcolor=COLORS["text"],
-        )
-        style.map(
-            "App.TCombobox",
-            foreground=[("readonly", COLORS["text"]), ("disabled", COLORS["muted"])],
-            fieldbackground=[("readonly", COLORS["field"]), ("disabled", COLORS["field"])],
-            background=[("readonly", COLORS["field"]), ("active", COLORS["card_alt"]), ("disabled", COLORS["field"])],
-            selectforeground=[("readonly", COLORS["text"])],
-            selectbackground=[("readonly", COLORS["field"])],
-        )
-        self.root.option_add("*TCombobox*Listbox.background", COLORS["field"])
-        self.root.option_add("*TCombobox*Listbox.foreground", COLORS["text"])
-        self.root.option_add("*TCombobox*Listbox.selectBackground", COLORS["accent"])
-        self.root.option_add("*TCombobox*Listbox.selectForeground", COLORS["text"])
-
-    def _set_icon(self) -> None:
-        png_path = resource_path("logo.png")
-        if png_path.exists():
-            try:
-                self._icon_image = tk.PhotoImage(file=str(png_path))
-                self.root.iconphoto(True, self._icon_image)
-                self._logo_image = self._icon_image.subsample(4, 4)
-                return
-            except tk.TclError:
-                self._icon_image = None
-
-        ico_path = resource_path("logo.ico")
-        if ico_path.exists():
-            try:
-                self.root.iconbitmap(default=str(ico_path))
-            except tk.TclError:
-                pass
-
-    def _enable_custom_frame(self) -> None:
-        if sys.platform == "win32":
-            try:
-                self.root.overrideredirect(True)
-            except tk.TclError:
-                return
-        self._apply_window_frame()
-        self._apply_rounded_region()
-
-    def _apply_window_frame(self) -> None:
-        if sys.platform != "win32":
-            return
-
-        self._hwnd = self.root.winfo_id()
-        try:
-            dwmapi = ctypes.windll.dwmapi
-        except AttributeError:
-            return
-
-        def set_attr(attribute: int, value: int) -> None:
-            data = ctypes.c_int(value)
-            result = dwmapi.DwmSetWindowAttribute(
-                wintypes.HWND(self._hwnd),
-                ctypes.c_uint(attribute),
-                ctypes.byref(data),
-                ctypes.sizeof(data),
-            )
-            if result != 0:
-                raise OSError(result, f"DwmSetWindowAttribute failed for {attribute}")
-
-        for dark_attr in (DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD):
-            try:
-                set_attr(dark_attr, 1)
-            except OSError:
-                continue
-
-        try:
-            set_attr(DWMWA_CAPTION_COLOR, colorref_from_hex(COLORS["titlebar"]))
-            set_attr(DWMWA_TEXT_COLOR, colorref_from_hex(COLORS["text"]))
-            set_attr(DWMWA_BORDER_COLOR, colorref_from_hex(COLORS["bg"]))
-        except OSError:
-            pass
-
-    def _apply_rounded_region(self) -> None:
-        if sys.platform != "win32":
-            return
-
-        self._hwnd = self.root.winfo_id()
-        width = self.root.winfo_width()
-        height = self.root.winfo_height()
-        if width <= 1 or height <= 1:
-            return
-
-        user32 = ctypes.windll.user32
-        gdi32 = ctypes.windll.gdi32
-        gdi32.CreateRoundRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        gdi32.CreateRoundRectRgn.restype = wintypes.HRGN
-        user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
-        user32.SetWindowRgn.restype = ctypes.c_int
-
-        region = gdi32.CreateRoundRectRgn(0, 0, width + 1, height + 1, CORNER_RADIUS, CORNER_RADIUS)
-        user32.SetWindowRgn(self._hwnd, region, True)
-
-    def _build_ui(self) -> None:
-        shell = tk.Frame(self.root, bg=COLORS["bg"], padx=0, pady=0)
-        shell.grid(row=0, column=0, sticky="nsew")
-        shell.columnconfigure(0, weight=1)
-        shell.rowconfigure(0, weight=1)
-
-        body = tk.Frame(shell, bg=COLORS["bg"])
-        body.grid(row=0, column=0, sticky="nsew")
-        body.columnconfigure(0, weight=1)
-        body.rowconfigure(0, weight=1)
-
-        container = tk.Frame(body, bg=COLORS["bg"], padx=16, pady=16)
-        container.grid(row=0, column=0, sticky="nsew")
-        container.columnconfigure(0, weight=1)
-        container.rowconfigure(1, weight=1)
-
-        header = self._make_card(container)
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        header.columnconfigure(1, weight=1)
-
-        if self._logo_image is not None:
-            tk.Label(
-                header,
-                image=self._logo_image,
-                bg=COLORS["card"],
-            ).grid(row=0, column=0, sticky="nw", padx=(0, 12), pady=(2, 0))
-
-        tk.Label(
-            header,
-            text="Gen3 Shiny Patcher for canonically leagal shinies\nGitHub@eightmouse",
-            bg=COLORS["card"],
-            fg=COLORS["muted"],
-            justify="left",
-            wraplength=760,
-            font=("Segoe UI", 10),
-        ).grid(row=0, column=1, sticky="w", pady=(2, 0))
-
-        panels = tk.Frame(container, bg=COLORS["bg"])
-        panels.grid(row=1, column=0, sticky="nsew")
-        panels.columnconfigure(0, weight=1, uniform="panel")
-        panels.columnconfigure(1, weight=1, uniform="panel")
-        panels.rowconfigure(0, weight=1)
-
-        files_card = self._make_card(panels)
-        files_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        files_card.columnconfigure(0, weight=1)
-        files_card.rowconfigure(1, weight=1)
-
-        tk.Label(
-            files_card,
-            text="ROM Files",
-            bg=COLORS["card"],
-            fg=COLORS["text"],
-            font=("Segoe UI Semibold", 12),
-        ).grid(row=0, column=0, sticky="w")
-        list_shell = tk.Frame(
-            files_card,
-            bg=COLORS["field"],
-            highlightbackground=COLORS["border"],
-            highlightcolor=COLORS["border"],
-            highlightthickness=1,
-            bd=0,
-            height=FILES_HEIGHT,
-            takefocus=0,
-        )
-        list_shell.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
-        list_shell.grid_propagate(False)
-        list_shell.columnconfigure(0, weight=1)
-        list_shell.rowconfigure(0, weight=1)
-
-        self.file_list = tk.Listbox(
-            list_shell,
-            selectmode=tk.EXTENDED,
-            height=10,
-            activestyle="none",
-            bg=COLORS["field"],
-            fg=COLORS["text"],
-            selectbackground=COLORS["accent"],
-            selectforeground=COLORS["text"],
-            highlightthickness=0,
-            relief="flat",
-            font=("Segoe UI", 10),
-        )
-        self.file_list.grid(row=0, column=0, sticky="nsew")
-
-        file_scroll = self._make_scrollbar(list_shell, self.file_list.yview)
-        file_scroll.grid(row=0, column=1, sticky="ns")
-        self.file_list.configure(yscrollcommand=file_scroll.set)
-
-        footer_row = tk.Frame(files_card, bg=COLORS["card"])
-        footer_row.grid(row=2, column=0, sticky="ew", pady=(8, 0))
-        footer_row.columnconfigure(0, weight=1, uniform="file_buttons")
-        footer_row.columnconfigure(1, weight=1, uniform="file_buttons")
-        footer_row.columnconfigure(2, weight=1, uniform="file_buttons")
-
-        add_button = self._make_button(footer_row, "Add ROMs", self.choose_files)
-        remove_button = self._make_button(footer_row, "Remove", self.remove_selected)
-        clear_button = self._make_button(footer_row, "Clear", self.clear_files)
-        add_button.grid(row=0, column=0, sticky="ew")
-        remove_button.grid(row=0, column=1, sticky="ew", padx=8)
-        clear_button.grid(row=0, column=2, sticky="ew")
-        self.file_buttons = [add_button, remove_button, clear_button]
-
-        tk.Label(
-            files_card,
-            textvariable=self.file_count_text,
-            bg=COLORS["card"],
-            fg=COLORS["muted"],
-            font=("Segoe UI", 9),
-        ).grid(row=3, column=0, sticky="w", pady=(6, 0))
-
-        settings_card = self._make_card(panels)
-        settings_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
-        settings_card.columnconfigure(1, weight=1)
-        settings_card.rowconfigure(5, weight=1)
-
-        tk.Label(
-            settings_card,
-            text="Patch Settings",
-            bg=COLORS["card"],
-            fg=COLORS["text"],
-            font=("Segoe UI Semibold", 12),
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
-        tk.Label(
-            settings_card,
-            text="Odds (1 in N)",
-            bg=COLORS["card"],
-            fg=COLORS["text"],
-            font=("Segoe UI", 10),
-        ).grid(row=1, column=0, sticky="w")
-        self.odds_combo = ttk.Combobox(
-            settings_card,
-            textvariable=self.odds_choice,
-            values=ODDS_PRESETS,
-            state="readonly",
-            style="App.TCombobox",
-        )
-        self.odds_combo.grid(row=1, column=1, sticky="ew")
-        self.odds_combo.bind("<<ComboboxSelected>>", self._on_odds_selected)
-
-        tk.Label(
-            settings_card,
-            text="Custom N",
-            bg=COLORS["card"],
-            fg=COLORS["text"],
-            font=("Segoe UI", 10),
-        ).grid(row=2, column=0, sticky="w", pady=(10, 0))
-        self.custom_entry = tk.Entry(
-            settings_card,
-            textvariable=self.custom_odds,
-            bg=COLORS["field"],
-            fg=COLORS["text"],
-            insertbackground=COLORS["text"],
-            disabledbackground=COLORS["field"],
-            disabledforeground=COLORS["muted"],
-            relief="flat",
-            highlightbackground=COLORS["border"],
-            highlightcolor=COLORS["accent"],
-            highlightthickness=1,
-            bd=0,
-            font=("Segoe UI", 10),
-        )
-        self.custom_entry.grid(row=2, column=1, sticky="ew", pady=(10, 0))
-
-        tk.Label(
-            settings_card,
-            text="Current support target: 1/64, 1/128, or 1/256. 1/32 and lower are experimental and may freeze or fail legality checks.",
-            bg=COLORS["card"],
-            fg=COLORS["muted"],
-            font=("Segoe UI", 9),
-            wraplength=360,
-            justify="left",
-        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(12, 10))
-
-        self.patch_button = self._make_button(settings_card, "Patch", self.start_patch, accent=True)
-        self.patch_button.configure(font=("Segoe UI Semibold", 11), pady=12)
-        self.patch_button.grid(row=4, column=0, columnspan=2, sticky="ew")
-
-        live_shell = tk.Frame(
-            settings_card,
-            bg=COLORS["field"],
-            highlightbackground=COLORS["border"],
-            highlightcolor=COLORS["border"],
-            highlightthickness=1,
-            bd=0,
-            height=LIVE_LOG_HEIGHT,
-            takefocus=0,
-        )
-        live_shell.grid(row=5, column=0, columnspan=2, sticky="nsew", pady=(12, 0))
-        live_shell.grid_propagate(False)
-        live_shell.columnconfigure(0, weight=1)
-        live_shell.rowconfigure(0, weight=1)
-
-        self.log_text = tk.Text(
-            live_shell,
-            height=9,
-            wrap="word",
-            state="disabled",
-            bg=COLORS["field"],
-            fg=COLORS["text"],
-            insertbackground=COLORS["text"],
-            relief="flat",
-            highlightthickness=0,
-            bd=0,
-            padx=8,
-            pady=8,
-            font=("Consolas", 9),
-        )
-        self.log_text.grid(row=0, column=0, sticky="nsew", padx=(8, 0), pady=8)
-
-        live_scroll = self._make_scrollbar(live_shell, self.log_text.yview)
-        live_scroll.grid(row=0, column=1, sticky="ns")
-        self.log_text.configure(yscrollcommand=live_scroll.set)
-
-    def _build_titlebar(self, parent: tk.Misc) -> tk.Frame:
-        titlebar = tk.Frame(parent, bg=COLORS["titlebar"], height=38)
-        titlebar.grid_propagate(False)
-        titlebar.columnconfigure(0, weight=1)
-        titlebar.rowconfigure(0, weight=1)
-
-        title_label = tk.Label(
-            titlebar,
-            text="KiraPatch",
-            bg=COLORS["titlebar"],
-            fg=COLORS["text"],
-            font=("Segoe UI Semibold", 10),
-        )
-        title_label.grid(row=0, column=0, sticky="w", padx=(12, 0), pady=(1, 0))
-
-        controls = tk.Frame(titlebar, bg=COLORS["titlebar"])
-        controls.grid(row=0, column=1, sticky="e", padx=(0, 8), pady=6)
-
-        minimize_button = self._make_titlebar_button(controls, "-", self._minimize_window, COLORS["title_button_hover"])
-        minimize_button.grid(row=0, column=0, padx=(0, 4))
-        close_button = self._make_titlebar_button(controls, "x", self._on_close, COLORS["title_close_hover"])
-        close_button.grid(row=0, column=1)
-
-        for widget in (titlebar, title_label):
-            widget.bind("<ButtonPress-1>", self._start_window_drag, add="+")
-            widget.bind("<B1-Motion>", self._drag_window, add="+")
-
-        return titlebar
-
-    def _make_titlebar_button(self, parent: tk.Misc, text: str, command: object, hover_bg: str) -> tk.Button:
-        return tk.Button(
-            parent,
-            text=text,
-            command=command,
-            width=4,
-            bg=COLORS["titlebar"],
-            fg=COLORS["text"],
-            activebackground=hover_bg,
-            activeforeground=COLORS["text"],
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            padx=0,
-            pady=2,
-            cursor="hand2",
-            takefocus=0,
-            font=("Segoe UI Semibold", 9),
-        )
-
-    def _make_card(self, parent: tk.Misc) -> tk.Frame:
-        return tk.Frame(
-            parent,
-            bg=COLORS["card"],
-            padx=14,
-            pady=14,
-            highlightbackground=COLORS["border"],
-            highlightcolor=COLORS["border"],
-            highlightthickness=1,
-            bd=0,
-            takefocus=0,
-        )
-
-    def _make_button(self, parent: tk.Misc, text: str, command: object, accent: bool = False) -> tk.Button:
-        bg = COLORS["accent"] if accent else COLORS["card_alt"]
-        fg = COLORS["text"]
-        active_bg = COLORS["accent_active"] if accent else COLORS["field"]
-        return tk.Button(
-            parent,
-            text=text,
-            command=command,
-            bg=bg,
-            fg=fg,
-            activebackground=active_bg,
-            activeforeground=COLORS["text"],
-            disabledforeground=COLORS["text"] if accent else COLORS["muted"],
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            padx=12,
-            pady=10,
-            cursor="hand2",
-            takefocus=0,
-            font=("Segoe UI Semibold", 10),
-        )
-
-    def _make_scrollbar(self, parent: tk.Misc, command: object) -> ThemedScrollbar:
-        return ThemedScrollbar(parent, command)
-
-    def _start_window_drag(self, event: tk.Event) -> None:
-        self._drag_offset = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
-
-    def _drag_window(self, event: tk.Event) -> None:
-        offset_x, offset_y = self._drag_offset
-        self.root.geometry(f"+{event.x_root - offset_x}+{event.y_root - offset_y}")
-
-    def _minimize_window(self) -> None:
-        if sys.platform == "win32":
-            try:
-                self.root.overrideredirect(False)
-            except tk.TclError:
-                pass
-        self.root.iconify()
-
-    def _on_window_map(self, _event: tk.Event) -> None:
-        if sys.platform == "win32" and self.root.state() == "normal":
-            self.root.after(10, self._enable_custom_frame)
-
-    def _on_close(self) -> None:
-        self.root.destroy()
-
-    def _on_odds_selected(self, _event: object) -> None:
-        self._sync_custom_odds_state()
-
-    def _sync_custom_odds_state(self) -> None:
-        is_custom = self.odds_choice.get() == "Custom"
-        combo_state = "readonly" if self.worker is None or not self.worker.is_alive() else "disabled"
-        entry_state = "normal" if is_custom else "disabled"
-        if combo_state == "disabled":
-            entry_state = "disabled"
-        if self.odds_combo is not None:
-            self.odds_combo.configure(state=combo_state)
-        if self.custom_entry is not None:
-            self.custom_entry.configure(state=entry_state)
-        if not is_custom:
-            self.custom_odds.set(self.odds_choice.get())
-
-    def _update_file_count(self) -> None:
-        count = len(self.paths)
-        if count == 0:
-            self.file_count_text.set("No ROMs selected")
-        elif count == 1:
-            self.file_count_text.set("1 ROM queued")
-        else:
-            self.file_count_text.set(f"{count} ROMs queued")
-
-    def choose_files(self) -> None:
-        selected = filedialog.askopenfilenames(
-            title="Select Gen 3 ROMs",
-            filetypes=[("ROM files", "*.gba *.rom"), ("All files", "*.*")],
-        )
-        if selected:
-            self.add_paths([Path(p) for p in selected])
-
-    def add_paths(self, new_paths: list[Path]) -> tuple[int, int]:
-        known = set()
-        for path in self.paths:
-            try:
-                known.add(path.resolve(strict=False))
-            except OSError:
-                continue
-
-        added = 0
-        ignored = 0
-        for path in new_paths:
-            if path.suffix.lower() not in {".gba", ".rom"}:
-                ignored += 1
-                continue
-            try:
-                resolved = path.resolve(strict=False)
-            except OSError:
-                ignored += 1
-                continue
-            if resolved in known:
-                ignored += 1
-                continue
-            self.paths.append(path)
-            if self.file_list is not None:
-                self.file_list.insert("end", str(path))
-            known.add(resolved)
-            added += 1
-
-        self._update_file_count()
-        return added, ignored
-
-    def remove_selected(self) -> None:
-        if self.file_list is None:
-            return
-        indices = list(self.file_list.curselection())
-        if not indices:
-            return
-        for idx in reversed(indices):
-            self.file_list.delete(idx)
-            del self.paths[idx]
-        self._update_file_count()
-
-    def clear_files(self) -> None:
-        if self.file_list is not None:
-            self.file_list.delete(0, "end")
-        self.paths.clear()
-        self._update_file_count()
-
-    def _append_log(self, text: str) -> None:
-        if self.log_text is None:
-            return
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", text)
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
-
-    def _selected_odds(self) -> int | None:
-        raw = self.custom_odds.get().strip() if self.odds_choice.get() == "Custom" else self.odds_choice.get()
-        if not raw.isdigit():
-            return None
-        value = int(raw)
-        if value <= 0:
-            return None
-        return value
-
-    def _set_busy(self, busy: bool) -> None:
-        entry_state = "normal" if self.odds_choice.get() == "Custom" else "disabled"
-        if self.patch_button is not None:
-            if busy:
-                self.patch_button.configure(
-                    text="Patching...",
-                    bg=COLORS["accent_active"],
-                    activebackground=COLORS["accent_active"],
-                    fg=COLORS["text"],
-                    activeforeground=COLORS["text"],
-                    cursor="watch",
-                )
-            else:
-                self.patch_button.configure(
-                    text="Patch",
-                    bg=COLORS["accent"],
-                    activebackground=COLORS["accent_active"],
-                    fg=COLORS["text"],
-                    activeforeground=COLORS["text"],
-                    cursor="hand2",
-                )
-        if self.odds_combo is not None:
-            self.odds_combo.configure(state="disabled" if busy else "readonly")
-        if self.custom_entry is not None:
-            self.custom_entry.configure(state="disabled" if busy else entry_state)
-        for button in self.file_buttons:
-            button.configure(state=tk.DISABLED if busy else tk.NORMAL)
-
-    def start_patch(self) -> None:
-        if self.worker is not None and self.worker.is_alive():
-            return
-        if not self.paths:
-            messagebox.showerror("KiraPatch", "Add at least one .gba or .rom ROM first.")
-            return
-
-        odds = self._selected_odds()
-        if odds is None:
-            messagebox.showerror("KiraPatch", "Enter a valid positive odds value.")
-            return
-
-        if self.log_text is not None:
-            self.log_text.configure(state="normal")
-            self.log_text.delete("1.0", "end")
-            self.log_text.configure(state="disabled")
-        self._append_log(f"\n=== Starting patch run (auto mode, 1/{odds}) ===\n")
-        self._set_busy(True)
-
-        paths = list(self.paths)
-        self.worker = threading.Thread(target=self._run_patch_worker, args=(paths, odds), daemon=True)
-        self.worker.start()
-
-    def _run_patch_worker(self, paths: list[Path], odds: int) -> None:
-        passed = 0
-        failed = 0
-
-        for path in paths:
-            buffer = io.StringIO()
-            try:
-                with contextlib.redirect_stdout(buffer):
-                    rc = patch_rom(
-                        input_path=path,
-                        odds=odds,
-                        mode="auto",
-                        output_path=None,
-                        overwrite_output=False,
-                        auto_rename_output=True,
-                    )
-            except Exception as exc:
-                rc = 1
-                print(f"[ERROR] {exc}", file=buffer)
-            if rc == 0:
-                passed += 1
-            else:
-                failed += 1
-            output = buffer.getvalue()
-            prefix = f"\n--- {path.name} ---\n"
-            self.log_queue.put(("log", prefix + output + "\n"))
-
-        summary = f"Finished. OK: {passed}  FAIL: {failed}"
-        self.log_queue.put(("done", summary))
-
-    def _poll_log_queue(self) -> None:
-        try:
-            while True:
-                kind, payload = self.log_queue.get_nowait()
-                if kind == "log":
-                    self._append_log(str(payload))
-
-                elif kind == "done":
-                    summary = str(payload)
-                    self._append_log(summary + "\n")
-                    self._set_busy(False)
-        except Empty:
-            pass
-        self.root.after(100, self._poll_log_queue)
 
 def main() -> int:
-    startup_paths = [Path(arg) for arg in sys.argv[1:] if arg.lower().endswith((".gba", ".rom"))]
-
-    root = tk.Tk()
-    KiraPatchApp(root, startup_paths)
-    root.mainloop()
+    startup = [Path(a) for a in sys.argv[1:] if Path(a).is_file()]
+    api = Api(startup)
+    theme = api._settings.get("theme", "light")
+    window = webview.create_window(
+        "KiraPatch",
+        url=str(resource_path("ui", "index.html")),
+        js_api=api,
+        width=820,
+        height=540,
+        min_size=(720, 480),
+        background_color=WINDOW_BG.get(theme, WINDOW_BG["light"]),
+    )
+    api._window = window
+    window.events.loaded += lambda: on_loaded(window, api)
+    webview.start(private_mode=True)
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

@@ -28,6 +28,13 @@ if errorlevel 1 (
   exit /b 1
 )
 
+python -c "import webview" 2>nul
+if errorlevel 1 (
+  echo [ERROR] pywebview is not installed. Run: python -m pip install -r requirements-gui.txt
+  pause
+  exit /b 1
+)
+
 for /f %%V in ('python -c "import sys; print(str(sys.version_info.major) + str(sys.version_info.minor))"') do set "PYVER=%%V"
 set "PYI_EXE=%APPDATA%\Python\Python%PYVER%\Scripts\pyinstaller.exe"
 

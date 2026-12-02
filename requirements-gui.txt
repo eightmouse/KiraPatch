@@ -1,0 +1,3 @@
+# Needed to run kira_patch_gui.py or build KiraPatch.exe (build_standalone.bat).
+# Uses the Edge WebView2 runtime that ships with Windows 10/11.
+pywebview==6.2.1
