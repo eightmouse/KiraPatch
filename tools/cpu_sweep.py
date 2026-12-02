@@ -120,18 +120,27 @@ def wilson(k: int, n: int, z: float = 2.576) -> tuple[float, float]:
     return (max(0.0, centre - half), min(1.0, centre + half))
 
 
-def attempts_from_calls(plan, calls: int) -> tuple[int, bool]:
-    """Attempts implied by a Random() call count, and whether the count fits the design.
+def attempts_for(plan, seed: int, mon, cap: int) -> tuple[int, bool, int]:
+    """(attempts, consistent with the design, RNG state the accepted attempt started from).
 
-    canonical replays CreateBoxMon: 4 calls per attempt (PID x2, IV x2).
-    pidloop draws only PID pairs: 2 calls per attempt, plus 2 IV calls.
+    canonical replays CreateBoxMon: 4 Random() calls per attempt (PID x2, IV x2).
+    pidloop searches on a private copy of the RNG and only commits the state
+    after the accepted PID pair, so the game calls Random() exactly twice (the
+    IVs) and the attempt count is recovered from the final RNG state.
     """
-    if plan.applied_mode == 'pidloop':
-        extra, per = 2, 2
-    else:
-        extra, per = 0, 4
-    body = calls - extra
-    return body // per, body >= per and body % per == 0
+    calls = mon.random_calls
+    if plan.applied_mode != 'pidloop':
+        ok = calls >= 4 and calls % 4 == 0
+        return calls // 4, ok, advance(seed, max(0, calls - 4))
+    if calls != 2:
+        return 0, False, seed
+    start = seed
+    for k in range(1, cap + 1):
+        after_pair = lcg_next(lcg_next(start))
+        if lcg_next(lcg_next(after_pair)) == mon.rng_after:
+            return k, True, start
+        start = after_pair
+    return cap + 1, False, seed
 
 
 def sweep_patched(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed: int,
@@ -151,10 +160,10 @@ def sweep_patched(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed
         checked += 1
         calls = mon.random_calls
         problems = []
-        attempts, whole = attempts_from_calls(plan, calls)
+        attempts, whole, start = attempts_for(plan, seed, mon, max_attempts)
         if not whole:
             odd_call_counts += 1
-            problems.append(f'{calls} Random() calls does not match whole attempts for {plan.applied_mode}')
+            problems.append(f'{calls} Random() calls / final RNG state do not fit {plan.applied_mode}')
         attempts_hist[attempts] = attempts_hist.get(attempts, 0) + 1
         if attempts > max_attempts:
             over_cap += 1
@@ -166,7 +175,6 @@ def sweep_patched(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed
         else:
             capped += 1
         # Invisibility check: vanilla CreateMon started at the accepted attempt's RNG state.
-        start = advance(seed, max(0, calls - 4))
         ref = vanilla.create_mon(seed=start, species=sp, level=level, tid=tid, sid=sid)
         if ref.raw != mon.raw:
             diff = [o for o in range(100) if ref.raw[o] != mon.raw[o]]
@@ -187,7 +195,7 @@ def sweep_patched(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed
         tid, sid = picker.getrandbits(16), picker.getrandbits(16)
         m = patched.create_mon(seed=seed, species=species[0], level=level, tid=tid, sid=sid,
                                count_instructions=True)
-        cost.append({'attempts': attempts_from_calls(plan, m.random_calls)[0], 'instructions': m.instructions})
+        cost.append({'attempts': attempts_for(plan, seed, m, max_attempts)[0], 'instructions': m.instructions})
     v = vanilla.create_mon(seed=1, species=species[0], level=level, tid=1, sid=2,
                            count_instructions=True)
     # Extra work over one vanilla CreateMon, spread over the attempts made.
@@ -226,7 +234,7 @@ def sweep_patched(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed
 
 
 def passthrough_test(patched: Gen3Cpu, vanilla: Gen3Cpu, cases: int, rng_seed: int,
-                     species: int, level: int) -> dict:
+                     species: int, level: int, pidloop: bool = False) -> dict:
     """Pokemon the hook must leave alone must be byte-identical to vanilla from the same seed.
 
     Covers OT_ID_PRESET (in-game trades), OT_ID_RANDOM_NO_SHINY (enemy
@@ -251,8 +259,19 @@ def passthrough_test(patched: Gen3Cpu, vanilla: Gen3Cpu, cases: int, rng_seed: i
             args['fixed_personality'] = picker.getrandbits(32)
         a = patched.create_mon(seed=seed, species=species, level=level, tid=tid, sid=sid, **args)
         b = vanilla.create_mon(seed=seed, species=species, level=level, tid=tid, sid=sid, **args)
-        if a.raw != b.raw or a.rng_after != b.rng_after or a.random_calls != b.random_calls:
-            failures.append({'case': name, 'seed': f'0x{seed:08X}', 'tid': tid, 'sid': sid})
+        problems = []
+        if a.raw != b.raw:
+            problems.append('bytes differ')
+        if a.rng_after != b.rng_after:
+            problems.append('final RNG state differs')
+        # pidloop draws the PID pair itself (same LCG, committed to gRngValue),
+        # so a non-fixed personality skips two Random() calls; fixed ones must match.
+        skipped = 2 if (pidloop and name != 'fixed_personality') else 0
+        if a.random_calls + skipped != b.random_calls:
+            problems.append(f'Random() calls {a.random_calls} vs vanilla {b.random_calls}')
+        if problems:
+            failures.append({'case': name, 'seed': f'0x{seed:08X}', 'tid': tid, 'sid': sid,
+                             'problems': problems})
     return {'cases': cases, 'failures': failures[:10], 'passed': not failures}
 
 
@@ -269,9 +288,9 @@ def leak_test(patched: Gen3Cpu, plan, pairs: int, rng_seed: int, species: int, l
     for _ in range(pairs):
         tid, sid = picker.getrandbits(16), picker.getrandbits(16)
         patched.create_mon(seed=picker.getrandbits(32), species=species, level=level, tid=tid, sid=sid)
-        m = patched.create_mon(seed=picker.getrandbits(32), species=species, level=level, tid=tid,
-                               sid=sid, fresh_ram=False)
-        attempts = attempts_from_calls(plan, m.random_calls)[0]
+        seed = picker.getrandbits(32)
+        m = patched.create_mon(seed=seed, species=species, level=level, tid=tid, sid=sid, fresh_ram=False)
+        attempts = attempts_for(plan, seed, m, max_attempts)[0]
         if m.is_shiny:
             second_shinies += 1
         elif attempts < max_attempts:
@@ -313,7 +332,8 @@ def main() -> int:
         report['leak_test'] = leak_test(patched, plan, args.leak_pairs, args.rng_seed + 1,
                                         args.species[0], args.level)
         report['passthrough_test'] = passthrough_test(patched, vanilla, args.passthrough_cases,
-                                                      args.rng_seed + 2, args.species[0], args.level)
+                                                      args.rng_seed + 2, args.species[0], args.level,
+                                                      pidloop=plan.applied_mode == 'pidloop')
         report['passed'] = (report['passed'] and not report['leak_test']['leak_detected']
                             and report['passthrough_test']['passed'])
         report['patch_changes'] = changes

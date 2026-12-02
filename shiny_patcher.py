@@ -2101,10 +2101,13 @@ def patch_data_canonical(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list
 #     ... SetBoxMonData calls, none of which use the RNG ...
 #     iv1 = Random(); iv2 = Random();
 #
-# Replacing only the Random32() with a loop that keeps drawing PID pairs until
-# one is shiny (or the attempt cap runs out) keeps the accepted PID halves and
-# the two IV calls consecutive. The result is exactly the Pokemon vanilla code
-# would have generated starting from a later RNG state, i.e. plain Method 1.
+# Replacing only the Random32() with a search for the next shiny PID pair
+# (or the last pair allowed by the attempt cap) keeps the accepted PID halves
+# and the two IV calls consecutive. The result is exactly the Pokemon vanilla
+# code would have generated starting from a later RNG state, i.e. Method 1.
+# The search runs on a private copy of the RNG state and the rest of
+# CreateBoxMon is resumed at vanilla's point in the frame, so the VBlank
+# Random() call cannot land between the PID and the IVs.
 # Every caller that creates a Pokemon with a random personality (starters,
 # gifts, statics, legendaries) goes through this one site.
 #
@@ -2182,7 +2185,15 @@ class ThumbAsm:
         return bytes(self.code)
 
 
-COND_EQ, COND_NE, COND_LS = 0x0, 0x1, 0x9
+COND_EQ, COND_NE, COND_LS, COND_PL = 0x0, 0x1, 0x9, 0x5
+
+LCG_MULTIPLIER = 0x41C64E6D
+LCG_INCREMENT = 0x6073
+REG_VCOUNT_ADDR = 0x04000006
+SCANLINES_PER_FRAME = 228
+# If the search drifts more than this many scanlines from where the hook
+# started, wait for that scanline again before committing (see below).
+PIDLOOP_PHASE_TOLERANCE = 8
 
 
 @dataclass(frozen=True)
@@ -2192,6 +2203,7 @@ class PidLoopSite:
     store_halfword: int      # original `str r4,[sp,#imm]` that saves the personality
     ot_type_reg: int         # high register holding otIdType (8-11)
     save_block2_ptr: int     # address of gSaveBlock2Ptr (IWRAM)
+    rng_value: int           # address of gRngValue (IWRAM)
 
 
 PIDLOOP_SITE_SIZE = 0x14  # bl Random; adds r4,r0,#0; bl Random; lsls; lsrs; lsls; orrs; str
@@ -2221,7 +2233,9 @@ def find_pidloop_site(data: bytearray, create_box_start: int) -> PidLoopSite:
 
     # Random must be the retail LCG: gRngValue = gRngValue * 0x41C64E6D + 0x6073.
     pool = (random_target + 4 + 0x10) & ~3
-    if (int.from_bytes(data[pool + 4:pool + 8], "little"), int.from_bytes(data[pool + 8:pool + 12], "little")) != (0x41C64E6D, 0x6073):
+    rng_value = int.from_bytes(data[pool:pool + 4], "little")
+    constants = (int.from_bytes(data[pool + 4:pool + 8], "little"), int.from_bytes(data[pool + 8:pool + 12], "little"))
+    if constants != (LCG_MULTIPLIER, LCG_INCREMENT) or not 0x03000000 <= rng_value < 0x03008000:
         raise ValueError("pidloop: personality call target does not look like Random().")
 
     # otIdType: `mov rX, <high reg>; cmp rX, #2` (OT_ID_RANDOM_NO_SHINY check).
@@ -2255,37 +2269,43 @@ def find_pidloop_site(data: bytearray, create_box_start: int) -> PidLoopSite:
     if sb2_ptr is None or not 0x03000000 <= sb2_ptr < 0x03008000:
         raise ValueError("pidloop: could not find gSaveBlock2Ptr in the player OT-ID branch.")
 
-    return PidLoopSite(pid_site, random_target, store, ot_reg, sb2_ptr)
+    return PidLoopSite(pid_site, random_target, store, ot_reg, sb2_ptr, rng_value)
 
 
-PIDLOOP_HOOK_ENTRY = 4  # the hook starts with a 4-byte `bx r3; nop` stub
+PIDLOOP_HOOK_ENTRY = 0
 
 
 def build_pidloop_hook(cave_offset: int, site: PidLoopSite, attempts: int) -> bytes:
     """Hook code placed in free space; returns the personality in r0.
 
-    Layout: `call_r3: bx r3; nop` then the entry point at cave + 4. The hook
-    lives at the end of the ROM, out of BL range of Random, so it calls
-    Random as `ldr r3,=Random|1; bl call_r3`.
+    1. Search: step a private copy of the RNG state with the retail LCG,
+       two outputs per attempt (PID low, PID high), until a pair is shiny for
+       the player's TID/SID or `attempts` pairs were drawn. Nothing global is
+       touched, so interrupts during the search do not matter.
+    2. Phase: VBlank calls Random() on hardware. Vanilla generates the PID
+       and IVs at a fixed point in the frame, before VBlank comes round. If
+       the search drifted more than a few scanlines from where the hook
+       started, wait until REG_VCOUNT reaches the starting scanline again so
+       the rest of CreateBoxMon runs at vanilla's point in the frame.
+    3. Commit: store the state after the accepted pair into gRngValue and
+       return the PID. The IVs are then the next two vanilla Random() calls.
 
-    Callee-saved registers are preserved. Only OT_ID_PLAYER_ID rerolls; preset
-    and random-no-shiny OT IDs draw exactly one pair, like vanilla. Interrupts
-    are masked only across the two Random() calls of each pair, so VBlank can
-    never split a PID while staying serviced between pairs.
+    Only OT_ID_PLAYER_ID rerolls; preset and random-no-shiny OT IDs draw
+    exactly one pair, like vanilla. Callee-saved registers are preserved.
     """
     if not 1 <= attempts <= 0xFFFFFFFF:
         raise ValueError("pidloop: attempts must be positive.")
     if cave_offset % 4:
         raise ValueError("pidloop: hook must be word aligned.")
-    random_addr = (ROM_EXEC_BASE + site.random_target) | 1
     a = ThumbAsm(cave_offset)
-    a.hw(0x4718, 0x46C0)                          # call_r3: bx r3; nop
-    a.hw(0xB5F0)                                  # entry: push {r4-r7,lr}
+    a.hw(0xB5F0)                                  # push {r4-r7,lr}
     a.hw(0xB081)                                  # sub sp,#4
+    a.ldr_lit(1, "vcount", REG_VCOUNT_ADDR)
+    a.hw(0x8809, 0x9100)                          # ldrh r1,[r1]; str r1,[sp] (start scanline)
     a.hw(0x4640 | ((site.ot_type_reg - 8) << 3))  # mov r0,<otIdType>
     a.hw(0x2701)                                  # movs r7,#1 (single draw)
-    a.hw(0x2801); a.b_cond(COND_EQ, "loop")       # OT_ID_PRESET -> vanilla
-    a.hw(0x2802); a.b_cond(COND_EQ, "loop")       # OT_ID_RANDOM_NO_SHINY -> vanilla
+    a.hw(0x2801); a.b_cond(COND_EQ, "search")     # OT_ID_PRESET -> vanilla
+    a.hw(0x2802); a.b_cond(COND_EQ, "search")     # OT_ID_RANDOM_NO_SHINY -> vanilla
     a.ldr_lit(0, "sb2", site.save_block2_ptr)
     a.hw(0x6800)                                  # ldr r0,[r0]
     a.hw(0x7A81, 0x7AC2, 0x0212, 0x4311)          # r1 = TID (bytes 0xA,0xB)
@@ -2293,22 +2313,34 @@ def build_pidloop_hook(cave_offset: int, site: PidLoopSite, attempts: int) -> by
     a.hw(0x4051)                                  # eors r1,r2
     a.hw(0x1C0E)                                  # adds r6,r1,#0 (TID ^ SID)
     a.ldr_lit(7, "attempts", attempts)
+    a.label("search")
+    a.ldr_lit(1, "rng", site.rng_value)
+    a.hw(0x6808)                                  # ldr r0,[r1] (private copy of the state)
+    a.ldr_lit(2, "mul", LCG_MULTIPLIER)
+    a.ldr_lit(3, "inc", LCG_INCREMENT)
     a.label("loop")
-    a.ldr_lit(0, "ime", REG_IME_ADDR)
-    a.hw(0x8801, 0x9100, 0x2100, 0x8001)          # save IME to [sp]; IME = 0
-    a.ldr_lit(3, "random", random_addr)
-    a.bl(cave_offset)                             # Random()
-    a.hw(0x1C04)                                  # adds r4,r0,#0 (PID low)
-    a.ldr_lit(3, "random", random_addr)
-    a.bl(cave_offset)                             # Random()
-    a.hw(0x0405)                                  # lsls r5,r0,#16 (PID high)
-    a.ldr_lit(0, "ime", REG_IME_ADDR)
-    a.hw(0x9900, 0x8001)                          # restore IME
-    a.hw(0x0C28, 0x4060, 0x4070)                  # r0 = high ^ low ^ TID ^ SID
-    a.hw(0x2807); a.b_cond(COND_LS, "done")       # shiny if < 8
+    a.hw(0x4350, 0x18C0, 0x0C04)                  # s = s*M + A; r4 = s >> 16 (PID low)
+    a.hw(0x4350, 0x18C0, 0x0C05)                  # s = s*M + A; r5 = s >> 16 (PID high)
+    a.hw(0x1C29, 0x4061, 0x4071)                  # r1 = high ^ low ^ TID ^ SID
+    a.hw(0x2907); a.b_cond(COND_LS, "found")      # shiny if < 8
     a.hw(0x3F01); a.b_cond(COND_NE, "loop")       # subs r7,#1
-    a.label("done")
-    a.hw(0x432C, 0x1C20)                          # r0 = low | high << 16
+    a.label("found")
+    a.ldr_lit(1, "vcount", REG_VCOUNT_ADDR)
+    a.hw(0x9B00)                                  # ldr r3,[sp] (start scanline)
+    a.hw(0x880A)                                  # ldrh r2,[r1]
+    a.hw(0x1AD2)                                  # subs r2,r2,r3
+    a.b_cond(COND_PL, "drift")
+    a.hw(0x3200 | SCANLINES_PER_FRAME)            # adds r2,#228 (wrap)
+    a.label("drift")
+    a.hw(0x2A00 | PIDLOOP_PHASE_TOLERANCE)        # cmp r2,#tolerance
+    a.b_cond(COND_LS, "commit")
+    a.label("wait")
+    a.hw(0x880A, 0x429A)                          # ldrh r2,[r1]; cmp r2,r3
+    a.b_cond(COND_NE, "wait")
+    a.label("commit")
+    a.ldr_lit(1, "rng", site.rng_value)
+    a.hw(0x6008)                                  # str r0,[r1] (gRngValue = state after the pair)
+    a.hw(0x042D, 0x432C, 0x1C20)                  # r0 = low | high << 16
     a.hw(0xB001, 0xBCF0, 0xBC02, 0x4708)          # add sp,#4; pop {r4-r7}; pop {r1}; bx r1
     return a.finish()
 
@@ -2393,7 +2425,7 @@ def patch_data_pidloop(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[s
         f"0x{site.pid_site:06X}: CreateBoxMon personality -> pidloop hook at 0x{cave:06X} "
         f"({len(hook)} bytes in end-of-ROM free space, via _call_via_r1 at 0x{call_via_r1:06X}; "
         f"up to {plan.reroll_attempts} PID pairs, otIdType in r{site.ot_type_reg}, "
-        f"gSaveBlock2Ptr 0x{site.save_block2_ptr:08X})",
+        f"gSaveBlock2Ptr 0x{site.save_block2_ptr:08X}, gRngValue 0x{site.rng_value:08X})",
     ]
 
 
