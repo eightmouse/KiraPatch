@@ -89,6 +89,16 @@ SYMBOLS: dict[int, GameSymbols] = {
         save_block2_ptr=0x0300500C,
         save_block1_ptr=0x03005008,
     ),
+    0xDAFFECEC: GameSymbols(
+        name='leafgreen_rev1',
+        crc32=0xDAFFECEC,
+        create_mon=0x0803DA68,
+        create_box_mon=0x0803DAD8,
+        random=0x08044EDC,
+        rng_value=0x03005000,
+        save_block2_ptr=0x0300500C,
+        save_block1_ptr=0x03005008,
+    ),
 }
 
 

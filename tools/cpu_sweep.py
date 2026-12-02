@@ -120,6 +120,20 @@ def wilson(k: int, n: int, z: float = 2.576) -> tuple[float, float]:
     return (max(0.0, centre - half), min(1.0, centre + half))
 
 
+def attempts_from_calls(plan, calls: int) -> tuple[int, bool]:
+    """Attempts implied by a Random() call count, and whether the count fits the design.
+
+    canonical replays CreateBoxMon: 4 calls per attempt (PID x2, IV x2).
+    pidloop draws only PID pairs: 2 calls per attempt, plus 2 IV calls.
+    """
+    if plan.applied_mode == 'pidloop':
+        extra, per = 2, 2
+    else:
+        extra, per = 0, 4
+    body = calls - extra
+    return body // per, body >= per and body % per == 0
+
+
 def sweep_patched(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed: int,
                   species: tuple[int, ...], level: int, cost_samples: int = 5,
                   max_failures: int = 20) -> dict:
@@ -137,10 +151,10 @@ def sweep_patched(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed
         checked += 1
         calls = mon.random_calls
         problems = []
-        if calls % 4:
+        attempts, whole = attempts_from_calls(plan, calls)
+        if not whole:
             odd_call_counts += 1
-            problems.append(f'{calls} Random() calls is not a whole number of 4-call attempts')
-        attempts = calls // 4
+            problems.append(f'{calls} Random() calls does not match whole attempts for {plan.applied_mode}')
         attempts_hist[attempts] = attempts_hist.get(attempts, 0) + 1
         if attempts > max_attempts:
             over_cap += 1
@@ -173,16 +187,19 @@ def sweep_patched(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed
         tid, sid = picker.getrandbits(16), picker.getrandbits(16)
         m = patched.create_mon(seed=seed, species=species[0], level=level, tid=tid, sid=sid,
                                count_instructions=True)
-        cost.append({'attempts': m.random_calls // 4, 'instructions': m.instructions})
+        cost.append({'attempts': attempts_from_calls(plan, m.random_calls)[0], 'instructions': m.instructions})
     v = vanilla.create_mon(seed=1, species=species[0], level=level, tid=1, sid=2,
                            count_instructions=True)
-    per_attempt = [c['instructions'] / c['attempts'] for c in cost if c['attempts']]
+    # Extra work over one vanilla CreateMon, spread over the attempts made.
+    per_attempt = [(c['instructions'] - v.instructions) / c['attempts']
+                   for c in cost if c['attempts'] > 1]
     avg_per_attempt = sum(per_attempt) / len(per_attempt) if per_attempt else None
 
     lo, hi = wilson(shinies, checked)
     target = 1.0 / plan.effective_one_in
     return {
         'mode': 'patched',
+        'patch_mode': plan.applied_mode,
         'rom': patched.sym.name,
         'requested_odds': plan.requested_odds,
         'planned_one_in': round(plan.effective_one_in, 2),
@@ -195,16 +212,48 @@ def sweep_patched(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed
         'rate_consistent_with_plan': lo <= target <= hi,
         'hit_cap_non_shiny': capped,
         'over_cap': over_cap,
-        'non_multiple_of_4_rng_calls': odd_call_counts,
+        'rng_call_count_mismatches': odd_call_counts,
         'attempts_histogram_top': sorted(attempts_hist.items(), key=lambda kv: -kv[1])[:10],
         'vanilla_instructions': v.instructions,
         'cost_samples': cost,
-        'instructions_per_attempt_avg': round(avg_per_attempt) if avg_per_attempt else None,
-        'worst_case_instructions_est': round(max_attempts * avg_per_attempt) if avg_per_attempt else None,
+        'extra_instructions_per_attempt': round(avg_per_attempt) if avg_per_attempt else None,
+        'worst_case_instructions_est': (round(v.instructions + max_attempts * avg_per_attempt)
+                                        if avg_per_attempt else None),
         'failures': failures,
         'passed': not failures and checked == seeds,
         'seconds': round(elapsed, 1),
     }
+
+
+def passthrough_test(patched: Gen3Cpu, vanilla: Gen3Cpu, cases: int, rng_seed: int,
+                     species: int, level: int) -> dict:
+    """Pokemon the hook must leave alone must be byte-identical to vanilla from the same seed.
+
+    Covers OT_ID_PRESET (in-game trades), OT_ID_RANDOM_NO_SHINY (enemy
+    trainers) and fixed personalities (wild nature/gender wrappers, scripted
+    Pokemon).
+    """
+    picker = random.Random(rng_seed)
+    failures = []
+    kinds = (
+        ('ot_id_preset', dict(ot_id_type=1)),
+        ('ot_id_random_no_shiny', dict(ot_id_type=2)),
+        ('fixed_personality', dict(has_fixed_personality=True)),
+    )
+    for i in range(cases):
+        name, extra = kinds[i % len(kinds)]
+        seed = picker.getrandbits(32)
+        tid, sid = picker.getrandbits(16), picker.getrandbits(16)
+        args = dict(extra)
+        if name == 'ot_id_preset':
+            args['fixed_ot_id'] = picker.getrandbits(32)
+        if name == 'fixed_personality':
+            args['fixed_personality'] = picker.getrandbits(32)
+        a = patched.create_mon(seed=seed, species=species, level=level, tid=tid, sid=sid, **args)
+        b = vanilla.create_mon(seed=seed, species=species, level=level, tid=tid, sid=sid, **args)
+        if a.raw != b.raw or a.rng_after != b.rng_after or a.random_calls != b.random_calls:
+            failures.append({'case': name, 'seed': f'0x{seed:08X}', 'tid': tid, 'sid': sid})
+    return {'cases': cases, 'failures': failures[:10], 'passed': not failures}
 
 
 def leak_test(patched: Gen3Cpu, plan, pairs: int, rng_seed: int, species: int, level: int) -> dict:
@@ -222,7 +271,7 @@ def leak_test(patched: Gen3Cpu, plan, pairs: int, rng_seed: int, species: int, l
         patched.create_mon(seed=picker.getrandbits(32), species=species, level=level, tid=tid, sid=sid)
         m = patched.create_mon(seed=picker.getrandbits(32), species=species, level=level, tid=tid,
                                sid=sid, fresh_ram=False)
-        attempts = m.random_calls // 4
+        attempts = attempts_from_calls(plan, m.random_calls)[0]
         if m.is_shiny:
             second_shinies += 1
         elif attempts < max_attempts:
@@ -246,8 +295,10 @@ def main() -> int:
     ap.add_argument('--species', type=int, nargs='+', default=list(DEFAULT_SPECIES))
     ap.add_argument('--output', type=Path, help='write the JSON report here')
     ap.add_argument('--patch-odds', type=int, help='patch the ROM in memory at 1/N and check the result')
-    ap.add_argument('--mode', default='auto', help='patch mode for --patch-odds (default: auto)')
+    ap.add_argument('--mode', default='auto', help='patch mode for --patch-odds: auto (current) or pidloop (new)')
     ap.add_argument('--leak-pairs', type=int, default=200, help='back-to-back call pairs for the leak test')
+    ap.add_argument('--passthrough-cases', type=int, default=300,
+                    help='trade / enemy-trainer / fixed-personality cases that must stay vanilla')
     args = ap.parse_args()
 
     clean = args.rom.read_bytes()
@@ -261,7 +312,10 @@ def main() -> int:
                                tuple(args.species), args.level)
         report['leak_test'] = leak_test(patched, plan, args.leak_pairs, args.rng_seed + 1,
                                         args.species[0], args.level)
-        report['passed'] = report['passed'] and not report['leak_test']['leak_detected']
+        report['passthrough_test'] = passthrough_test(patched, vanilla, args.passthrough_cases,
+                                                      args.rng_seed + 2, args.species[0], args.level)
+        report['passed'] = (report['passed'] and not report['leak_test']['leak_detected']
+                            and report['passthrough_test']['passed'])
         report['patch_changes'] = changes
     text = json.dumps(report, indent=2)
     print(text)

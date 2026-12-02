@@ -218,6 +218,11 @@ BASE_SHINY_NUMERATOR = 65536
 BASE_THRESHOLD = 8
 MAX_NATIVE_THRESHOLD = 255
 MAX_CANONICAL_REROLL_ATTEMPTS = 1024
+# pidloop attempts cost a few dozen instructions each, so the cap can be far
+# higher than the canonical CreateMon replay: 65536 attempts miss a shiny
+# only ~0.03% of the time and stay well under a second of CPU time.
+PIDLOOP_MAX_ATTEMPTS = 65536
+REG_IME_ADDR = 0x04000208
 SUPPORTED_CANONICAL_ODDS_FLOOR = 64
 STRETCH_CANONICAL_ODDS = 32
 THUMB_BL_MIN_DELTA = -0x400000
@@ -341,12 +346,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=("auto", "canonical", "legacy", "native", "reroll"),
+        choices=("auto", "canonical", "legacy", "native", "reroll", "pidloop"),
         default="auto",
         help=(
             "Patch strategy: auto/canonical/reroll uses canonical PID rerolls "
             "(current-standard PKHeX-clean target). legacy/native keep the older "
-            "visual-check threshold patch behavior."
+            "visual-check threshold patch behavior. pidloop is the experimental "
+            "next-generation hook (Method 1 only, FireRed/LeafGreen so far)."
         ),
     )
     parser.add_argument(
@@ -442,7 +448,12 @@ def build_reroll_plan(odds: int) -> OddsPlan:
     )
 
 
-def build_canonical_plan(odds: int, requested_mode: str) -> OddsPlan:
+def build_canonical_plan(
+    odds: int,
+    requested_mode: str,
+    max_attempts: int = MAX_CANONICAL_REROLL_ATTEMPTS,
+    applied_mode: str = "canonical",
+) -> OddsPlan:
     if odds <= 0:
         raise ValueError("--odds must be a positive integer.")
     if odds > 8192:
@@ -470,7 +481,7 @@ def build_canonical_plan(odds: int, requested_mode: str) -> OddsPlan:
             high_p = 1.0 - ((1.0 - base_p) ** high)
             uncapped_attempts = low if abs(low_p - target_p) <= abs(high_p - target_p) else high
 
-    attempts = min(uncapped_attempts, MAX_CANONICAL_REROLL_ATTEMPTS)
+    attempts = min(uncapped_attempts, max_attempts)
     reroll_capped = attempts != uncapped_attempts
 
     effective_p = 1.0 - ((1.0 - base_p) ** attempts)
@@ -479,7 +490,7 @@ def build_canonical_plan(odds: int, requested_mode: str) -> OddsPlan:
     return OddsPlan(
         requested_odds=odds,
         requested_mode=requested_mode,
-        applied_mode="canonical",
+        applied_mode=applied_mode,
         threshold=BASE_THRESHOLD,
         effective_bits=16,
         effective_one_in=effective_one_in,
@@ -490,8 +501,10 @@ def build_canonical_plan(odds: int, requested_mode: str) -> OddsPlan:
 
 
 def build_odds_plan(odds: int, mode: str) -> OddsPlan:
-    if mode not in {"auto", "canonical", "legacy", "native", "reroll"}:
+    if mode not in {"auto", "canonical", "legacy", "native", "reroll", "pidloop"}:
         raise ValueError(f"Unsupported mode: {mode}")
+    if mode == "pidloop":
+        return build_canonical_plan(odds, mode, PIDLOOP_MAX_ATTEMPTS, "pidloop")
     if mode in {"auto", "canonical", "reroll"}:
         return build_canonical_plan(odds, mode)
     legacy_mode = "native" if mode == "legacy" else mode
@@ -2078,6 +2091,312 @@ def patch_data_canonical(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list
 
     return changes
 
+# ---------------------------------------------------------------------------
+# pidloop: reroll only the personality value inside CreateBoxMon.
+#
+# Retail CreateBoxMon (pret pokefirered/pokeemerald/pokeruby src/pokemon.c):
+#
+#     personality = hasFixedPersonality ? fixedPersonality : Random32();
+#     ... choose OT ID (player / preset / random-no-shiny) ...
+#     ... SetBoxMonData calls, none of which use the RNG ...
+#     iv1 = Random(); iv2 = Random();
+#
+# Replacing only the Random32() with a loop that keeps drawing PID pairs until
+# one is shiny (or the attempt cap runs out) keeps the accepted PID halves and
+# the two IV calls consecutive. The result is exactly the Pokemon vanilla code
+# would have generated starting from a later RNG state, i.e. plain Method 1.
+# Every caller that creates a Pokemon with a random personality (starters,
+# gifts, statics, legendaries) goes through this one site.
+#
+# Fixed-personality callers (wild nature/gender wrappers, Method H) and
+# preset/random OT IDs (trades, enemy trainers) are not rerolled here.
+# ---------------------------------------------------------------------------
+
+
+class ThumbAsm:
+    """Minimal Thumb assembler: halfwords, labels, branches and a literal pool."""
+
+    def __init__(self, origin: int):
+        self.origin = origin  # ROM offset of the first byte
+        self.code = bytearray()
+        self.labels: dict[str, int] = {}
+        self.fixups: list[tuple[int, str, str]] = []  # (pos, kind, label)
+        self.literals: list[tuple[str, int]] = []
+
+    def here(self) -> int:
+        return self.origin + len(self.code)
+
+    def hw(self, *values: int) -> None:
+        for value in values:
+            self.code.extend((value & 0xFFFF).to_bytes(2, "little"))
+
+    def label(self, name: str) -> None:
+        if name in self.labels:
+            raise ValueError(f"duplicate label {name}")
+        self.labels[name] = self.here()
+
+    def b_cond(self, cond: int, label: str) -> None:
+        self.fixups.append((len(self.code), f"bcond{cond}", label))
+        self.hw(0xD000 | (cond << 8))
+
+    def b(self, label: str) -> None:
+        self.fixups.append((len(self.code), "b", label))
+        self.hw(0xE000)
+
+    def bl(self, target_offset: int) -> None:
+        self.code.extend(encode_thumb_bl(self.here(), target_offset))
+
+    def ldr_lit(self, rd: int, name: str, value: int) -> None:
+        if name not in dict(self.literals):
+            self.literals.append((name, value & 0xFFFFFFFF))
+        self.fixups.append((len(self.code), f"ldr{rd}", f"lit:{name}"))
+        self.hw(0x4800 | (rd << 8))
+
+    def finish(self) -> bytes:
+        if len(self.code) % 4:
+            self.hw(0x46C0)  # nop to word-align the literal pool
+        for name, value in self.literals:
+            self.labels[f"lit:{name}"] = self.here()
+            self.code.extend(value.to_bytes(4, "little"))
+        for pos, kind, label in self.fixups:
+            target = self.labels[label]
+            addr = self.origin + pos
+            if kind.startswith("bcond"):
+                delta = (target - (addr + 4)) >> 1
+                if not -128 <= delta <= 127:
+                    raise ValueError(f"conditional branch to {label} out of range")
+                value = 0xD000 | (int(kind[5:]) << 8) | (delta & 0xFF)
+            elif kind == "b":
+                delta = (target - (addr + 4)) >> 1
+                if not -1024 <= delta <= 1023:
+                    raise ValueError(f"branch to {label} out of range")
+                value = 0xE000 | (delta & 0x7FF)
+            else:  # ldr rd,[pc,#imm]
+                rd = int(kind[3:])
+                base = (addr + 4) & ~3
+                offset = target - base
+                if offset < 0 or offset % 4 or offset > 1020:
+                    raise ValueError(f"literal {label} out of range")
+                value = 0x4800 | (rd << 8) | (offset >> 2)
+            self.code[pos:pos + 2] = value.to_bytes(2, "little")
+        return bytes(self.code)
+
+
+COND_EQ, COND_NE, COND_LS = 0x0, 0x1, 0x9
+
+
+@dataclass(frozen=True)
+class PidLoopSite:
+    pid_site: int            # ROM offset of the first `bl Random` of Random32()
+    random_target: int       # ROM offset of Random
+    store_halfword: int      # original `str r4,[sp,#imm]` that saves the personality
+    ot_type_reg: int         # high register holding otIdType (8-11)
+    save_block2_ptr: int     # address of gSaveBlock2Ptr (IWRAM)
+
+
+PIDLOOP_SITE_SIZE = 0x14  # bl Random; adds r4,r0,#0; bl Random; lsls; lsrs; lsls; orrs; str
+
+
+def find_pidloop_site(data: bytearray, create_box_start: int) -> PidLoopSite:
+    """Locate Random32() for the personality and the OT-ID inputs in CreateBoxMon."""
+    window_end = min(len(data) - 0x20, create_box_start + 0x200)
+    site = None
+    for off in range(create_box_start, window_end, 2):
+        try:
+            first = decode_thumb_bl_target(data, off)
+            second = decode_thumb_bl_target(data, off + 6)
+        except ValueError:
+            continue
+        if first != second or read_halfword(data, off + 4) != 0x1C04:  # adds r4,r0,#0
+            continue
+        tail = tuple(read_halfword(data, off + 10 + 2 * i) for i in range(4))
+        store = read_halfword(data, off + 18)
+        # lsls r4,r4,#16; lsrs r4,r4,#16; lsls r0,r0,#16; orrs r4,r0; str r4,[sp,#imm]
+        if tail == (0x0424, 0x0C24, 0x0400, 0x4304) and (store & 0xFF00) == 0x9400:
+            site = (off, first, store)
+            break
+    if site is None:
+        raise ValueError("pidloop: could not find Random32() personality call in CreateBoxMon.")
+    pid_site, random_target, store = site
+
+    # Random must be the retail LCG: gRngValue = gRngValue * 0x41C64E6D + 0x6073.
+    pool = (random_target + 4 + 0x10) & ~3
+    if (int.from_bytes(data[pool + 4:pool + 8], "little"), int.from_bytes(data[pool + 8:pool + 12], "little")) != (0x41C64E6D, 0x6073):
+        raise ValueError("pidloop: personality call target does not look like Random().")
+
+    # otIdType: `mov rX, <high reg>; cmp rX, #2` (OT_ID_RANDOM_NO_SHINY check).
+    ot_reg = None
+    for off in range(pid_site + PIDLOOP_SITE_SIZE, pid_site + 0x40, 2):
+        mov = read_halfword(data, off)
+        if (mov & 0xFFC0) == 0x4640:
+            rd = mov & 7
+            if read_halfword(data, off + 2) == (0x2800 | (rd << 8) | 2):
+                ot_reg = 8 + ((mov >> 3) & 7)
+                break
+    if ot_reg is None:
+        raise ValueError("pidloop: could not find the otIdType comparison after the personality call.")
+
+    # Player branch: `ldr rA,=gSaveBlock2Ptr; ldr rB,[rA]; ldrb rC,[rB,#0xA]`.
+    sb2_ptr = None
+    for off in range(pid_site + PIDLOOP_SITE_SIZE, pid_site + 0x80, 2):
+        ldr = read_halfword(data, off)
+        if (ldr & 0xF800) != 0x4800:
+            continue
+        ra = (ldr >> 8) & 7
+        deref = read_halfword(data, off + 2)
+        if (deref & 0xFFC0) != 0x6800 or ((deref >> 3) & 7) != ra:
+            continue
+        rb = deref & 7
+        first_byte = read_halfword(data, off + 4)
+        if (first_byte & 0xF800) == 0x7800 and ((first_byte >> 6) & 0x1F) == 0x0A and ((first_byte >> 3) & 7) == rb:
+            literal = ((off + 4) & ~3) + ((ldr & 0xFF) << 2)
+            sb2_ptr = int.from_bytes(data[literal:literal + 4], "little")
+            break
+    if sb2_ptr is None or not 0x03000000 <= sb2_ptr < 0x03008000:
+        raise ValueError("pidloop: could not find gSaveBlock2Ptr in the player OT-ID branch.")
+
+    return PidLoopSite(pid_site, random_target, store, ot_reg, sb2_ptr)
+
+
+PIDLOOP_HOOK_ENTRY = 4  # the hook starts with a 4-byte `bx r3; nop` stub
+
+
+def build_pidloop_hook(cave_offset: int, site: PidLoopSite, attempts: int) -> bytes:
+    """Hook code placed in free space; returns the personality in r0.
+
+    Layout: `call_r3: bx r3; nop` then the entry point at cave + 4. The hook
+    lives at the end of the ROM, out of BL range of Random, so it calls
+    Random as `ldr r3,=Random|1; bl call_r3`.
+
+    Callee-saved registers are preserved. Only OT_ID_PLAYER_ID rerolls; preset
+    and random-no-shiny OT IDs draw exactly one pair, like vanilla. Interrupts
+    are masked only across the two Random() calls of each pair, so VBlank can
+    never split a PID while staying serviced between pairs.
+    """
+    if not 1 <= attempts <= 0xFFFFFFFF:
+        raise ValueError("pidloop: attempts must be positive.")
+    if cave_offset % 4:
+        raise ValueError("pidloop: hook must be word aligned.")
+    random_addr = (ROM_EXEC_BASE + site.random_target) | 1
+    a = ThumbAsm(cave_offset)
+    a.hw(0x4718, 0x46C0)                          # call_r3: bx r3; nop
+    a.hw(0xB5F0)                                  # entry: push {r4-r7,lr}
+    a.hw(0xB081)                                  # sub sp,#4
+    a.hw(0x4640 | ((site.ot_type_reg - 8) << 3))  # mov r0,<otIdType>
+    a.hw(0x2701)                                  # movs r7,#1 (single draw)
+    a.hw(0x2801); a.b_cond(COND_EQ, "loop")       # OT_ID_PRESET -> vanilla
+    a.hw(0x2802); a.b_cond(COND_EQ, "loop")       # OT_ID_RANDOM_NO_SHINY -> vanilla
+    a.ldr_lit(0, "sb2", site.save_block2_ptr)
+    a.hw(0x6800)                                  # ldr r0,[r0]
+    a.hw(0x7A81, 0x7AC2, 0x0212, 0x4311)          # r1 = TID (bytes 0xA,0xB)
+    a.hw(0x7B02, 0x7B43, 0x021B, 0x431A)          # r2 = SID (bytes 0xC,0xD)
+    a.hw(0x4051)                                  # eors r1,r2
+    a.hw(0x1C0E)                                  # adds r6,r1,#0 (TID ^ SID)
+    a.ldr_lit(7, "attempts", attempts)
+    a.label("loop")
+    a.ldr_lit(0, "ime", REG_IME_ADDR)
+    a.hw(0x8801, 0x9100, 0x2100, 0x8001)          # save IME to [sp]; IME = 0
+    a.ldr_lit(3, "random", random_addr)
+    a.bl(cave_offset)                             # Random()
+    a.hw(0x1C04)                                  # adds r4,r0,#0 (PID low)
+    a.ldr_lit(3, "random", random_addr)
+    a.bl(cave_offset)                             # Random()
+    a.hw(0x0405)                                  # lsls r5,r0,#16 (PID high)
+    a.ldr_lit(0, "ime", REG_IME_ADDR)
+    a.hw(0x9900, 0x8001)                          # restore IME
+    a.hw(0x0C28, 0x4060, 0x4070)                  # r0 = high ^ low ^ TID ^ SID
+    a.hw(0x2807); a.b_cond(COND_LS, "done")       # shiny if < 8
+    a.hw(0x3F01); a.b_cond(COND_NE, "loop")       # subs r7,#1
+    a.label("done")
+    a.hw(0x432C, 0x1C20)                          # r0 = low | high << 16
+    a.hw(0xB001, 0xBCF0, 0xBC02, 0x4708)          # add sp,#4; pop {r4-r7}; pop {r1}; bx r1
+    return a.finish()
+
+
+def find_call_via_r1(data: bytearray, near: int) -> int:
+    """Find libgcc's `_call_via_r1` (bx r1; nop) within BL range of `near`.
+
+    GCC-built GBA games link the `_call_via_rX` veneers (bx rX; nop for
+    r0..r7, back to back). A BL to `bx r1` with r1 = target|1 is a long call.
+    """
+    low = max(0, near + THUMB_BL_MIN_DELTA) & ~3
+    high = min(len(data) - 32, near + THUMB_BL_MAX_DELTA)
+    veneers = b"".join(((0x4700 | (r << 3)).to_bytes(2, "little") + (0x46C0).to_bytes(2, "little")) for r in range(8))
+    pos = bytes(data).find(veneers, low, high + len(veneers))
+    if pos < 0 or pos % 4:
+        raise ValueError("pidloop: could not find the _call_via_rX veneers in BL range.")
+    return pos + 4  # _call_via_r1
+
+
+def find_free_space(data: bytearray, size: int) -> int:
+    """Word-aligned offset in the trailing 0xFF padding at the end of the ROM.
+
+    Unlike zero runs in the middle of the ROM, trailing 0xFF padding is never
+    read by the game.
+    """
+    last = len(data) - 1
+    while last >= 0 and data[last] == 0xFF:
+        last -= 1
+    start = (last + 1 + 0x100 + 0xF) & ~0xF  # leave a gap after the last real byte
+    if start + size > len(data):
+        raise ValueError("pidloop: not enough free space at the end of the ROM.")
+    return start
+
+
+def build_pidloop_site_patch(site: PidLoopSite, entry_offset: int, call_via_r1: int) -> bytes:
+    """Replacement for the 20-byte Random32() sequence at the personality site.
+
+        ldr r1,=hook_entry|1
+        bl  _call_via_r1          ; long call, returns here with r0 = personality
+        adds r4,r0,#0             ; leave r4 as vanilla does
+        str r4,[sp,#imm]          ; original personality store
+        b   <end of old sequence>
+        (padding, literal)
+    """
+    base = site.pid_site
+    out = bytearray(PIDLOOP_SITE_SIZE)
+    lit_pos = (base + 0x0C + 3) & ~3
+    if lit_pos + 4 > base + PIDLOOP_SITE_SIZE:
+        raise ValueError("pidloop: no room for the hook address literal at the site.")
+    ldr_off = lit_pos - ((base + 4) & ~3)
+    code = bytearray((0x4900 | (ldr_off >> 2)).to_bytes(2, "little"))   # ldr r1,[pc,#..]
+    code += encode_thumb_bl(base + 2, call_via_r1)
+    code += (0x1C04).to_bytes(2, "little")
+    code += site.store_halfword.to_bytes(2, "little")
+    delta = (base + PIDLOOP_SITE_SIZE - (base + len(code) + 4)) >> 1
+    code += (0xE000 | (delta & 0x7FF)).to_bytes(2, "little")
+    out[:len(code)] = code
+    for pos in range(len(code), lit_pos - base, 2):
+        out[pos:pos + 2] = (0x46C0).to_bytes(2, "little")
+    out[lit_pos - base:lit_pos - base + 4] = ((ROM_EXEC_BASE + entry_offset) | 1).to_bytes(4, "little")
+    for pos in range(lit_pos - base + 4, PIDLOOP_SITE_SIZE, 2):
+        out[pos:pos + 2] = (0x46C0).to_bytes(2, "little")
+    return bytes(out)
+
+
+def patch_data_pidloop(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[str]:
+    if spec.game_code not in {"BPRE", "BPGE"}:
+        raise ValueError("pidloop mode currently supports FireRed and LeafGreen only.")
+    cmp_offset = canonical_cmp_site(spec).offset
+    create_box_call = find_canonical_create_mon_layout(data, cmp_offset)[0] - 4
+    create_box_start = decode_thumb_bl_target(data, create_box_call)
+    site = find_pidloop_site(data, create_box_start)
+    call_via_r1 = find_call_via_r1(data, site.pid_site)
+
+    size = len(build_pidloop_hook(0, site, plan.reroll_attempts))
+    cave = find_free_space(data, size)
+    hook = build_pidloop_hook(cave, site, plan.reroll_attempts)
+    data[cave:cave + len(hook)] = hook
+    data[site.pid_site:site.pid_site + PIDLOOP_SITE_SIZE] = build_pidloop_site_patch(
+        site, cave + PIDLOOP_HOOK_ENTRY, call_via_r1)
+    return [
+        f"0x{site.pid_site:06X}: CreateBoxMon personality -> pidloop hook at 0x{cave:06X} "
+        f"({len(hook)} bytes in end-of-ROM free space, via _call_via_r1 at 0x{call_via_r1:06X}; "
+        f"up to {plan.reroll_attempts} PID pairs, otIdType in r{site.ot_type_reg}, "
+        f"gSaveBlock2Ptr 0x{site.save_block2_ptr:08X})",
+    ]
+
+
 def detect_site_format(data: bytearray, site: PatchSite) -> str:
     if site.offset >= len(data):
         raise ValueError(f"Offset 0x{site.offset:06X} is outside ROM size.")
@@ -2135,6 +2454,8 @@ def patch_data_legacy(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[st
 
 
 def patch_data(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[str]:
+    if plan.applied_mode == "pidloop":
+        return patch_data_pidloop(data, spec, plan)
     if plan.applied_mode == "canonical":
         return patch_data_canonical(data, spec, plan)
     return patch_data_legacy(data, spec, plan)
