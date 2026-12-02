@@ -19,7 +19,7 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from unicorn import UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB, Uc, UcError
+from unicorn import UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_WRITE, UC_MODE_THUMB, Uc, UcError
 from unicorn.arm_const import (
     UC_ARM_REG_LR,
     UC_ARM_REG_R0,
@@ -72,6 +72,14 @@ class GameSymbols:
     save_block2_static: int | None = None  # gSaveBlock2 (RS)
     save_block1_ptr: int | None = None  # gSaveBlock1Ptr (FRLG/E): met location lookup reads it
     trainer_id_offset: int = 0x0A
+    # Wild generation (FRLG so far): TryGenerateWildMon, GenerateFishingEncounter,
+    # gEnemyParty, and a sample land table (WildPokemonInfo *) for sweeps.
+    try_generate_wild: int | None = None
+    generate_fishing: int | None = None
+    enemy_party: int | None = None
+    sample_land_info: int | None = None
+    player_party: int | None = None       # gPlayerParty (repel checks read the lead)
+    repel_var_offset: int = 0x1040        # VAR_REPEL_STEP_COUNT in save block 1 (FRLG)
 
 
 # Derived from the ROM bytes and cross-checked against the pret decomp layout:
@@ -88,6 +96,11 @@ SYMBOLS: dict[int, GameSymbols] = {
         rng_value=0x03005000,
         save_block2_ptr=0x0300500C,
         save_block1_ptr=0x03005008,
+        try_generate_wild=0x08082AEC,
+        generate_fishing=0x08082B64,
+        enemy_party=0x0202402C,
+        player_party=0x02024284,
+        sample_land_info=0x083C8E90,  # Route 1
     ),
     0xDAFFECEC: GameSymbols(
         name='leafgreen_rev1',
@@ -98,6 +111,11 @@ SYMBOLS: dict[int, GameSymbols] = {
         rng_value=0x03005000,
         save_block2_ptr=0x0300500C,
         save_block1_ptr=0x03005008,
+        try_generate_wild=0x08082AD4,
+        generate_fishing=0x08082B4C,
+        enemy_party=0x0202402C,
+        player_party=0x02024284,
+        sample_land_info=0x083C8D3C,  # Route 1
     ),
     0xAEAC73E6: GameSymbols(
         name='ruby_rev2',
@@ -143,6 +161,8 @@ class GeneratedMon:
     rng_after: int
     instructions: int | None
     random_calls: int = 0     # how many times Random() ran during the call
+    commit_state: int | None = None  # wild: RNG state the hook committed (see generate_wild)
+    encounter: bool = True           # wild: TryGenerateWildMon returned TRUE
 
     @property
     def tid(self) -> int:
@@ -315,7 +335,72 @@ class Gen3Cpu:
         if pc != RETURN_SENTINEL:
             raise RuntimeError(f'call to 0x{func:08X} did not return (stopped at 0x{pc:08X})')
         self.last_random_calls = randoms[0]
+        self.last_return = uc.reg_read(UC_ARM_REG_R0)
         return counter[0] if count_instructions else None
+
+    def generate_wild(self, *, seed: int, tid: int, sid: int, info: int | None = None, area: int = 0,
+                      flags: int = 0, fishing_rod: int | None = None, fresh_ram: bool = True,
+                      count_instructions: bool = False, repel_steps: int = 0,
+                      lead_level: int = 0, map_num: int | None = None) -> GeneratedMon:
+        """TryGenerateWildMon(info, area, flags), or GenerateFishingEncounter(info, rod).
+
+        The result is gEnemyParty[0]. `commit_state` on the returned object is
+        the last value written to gRngValue by code other than Random(): with
+        the wild hook installed, the start state it chose for the replay.
+        """
+        if self.sym.try_generate_wild is None:
+            raise ValueError(f'{self.sym.name}: no wild generation symbols')
+        info = info if info is not None else self.sym.sample_land_info
+        if fresh_ram:
+            self.reset_ram()
+        self.set_trainer_id(tid, sid)
+        if map_num is not None:  # gSaveBlock1Ptr->location.mapNum (Unown chambers use it)
+            self.write(SAVEBLOCK1_BUFFER + 5, bytes([map_num]))
+        if repel_steps:
+            # VAR_REPEL_STEP_COUNT and a healthy, non-egg lead (HP and level live
+            # in the unencrypted party extension; the all-zero box data reads as
+            # a valid non-egg).
+            self.write(SAVEBLOCK1_BUFFER + self.sym.repel_var_offset, struct.pack('<H', repel_steps))
+            self.write(self.sym.player_party + 84, bytes([lead_level]))
+            self.write(self.sym.player_party + 86, struct.pack('<H', 20))
+        self.write_u32(self.sym.rng_value, seed)
+        writes: list[int] = []
+        rnd_lo, rnd_hi = self.sym.random, self.sym.random + 0x20
+
+        def on_write(uc, _access, _addr, _size, value, _data):
+            pc = uc.reg_read(UC_ARM_REG_PC)
+            if not rnd_lo <= pc < rnd_hi:
+                writes.append(value & MASK32)
+
+        hook = self.uc.hook_add(UC_HOOK_MEM_WRITE, on_write, begin=self.sym.rng_value,
+                                end=self.sym.rng_value + 3)
+        try:
+            if fishing_rod is None:
+                n = self.call(self.sym.try_generate_wild, [info, area, flags],
+                              count_instructions=count_instructions)
+            else:
+                n = self.call(self.sym.generate_fishing, [info, fishing_rod],
+                              count_instructions=count_instructions)
+        finally:
+            self.uc.hook_del(hook)
+        generated = self.last_return & 0xFF
+        mon = self._read_mon(self.sym.enemy_party, n)
+        object.__setattr__(mon, 'commit_state', writes[-1] if writes else None)
+        object.__setattr__(mon, 'encounter', bool(generated) if fishing_rod is None else True)
+        return mon
+
+    def _read_mon(self, address: int, instructions: int | None) -> GeneratedMon:
+        raw = self.read(address, PARTY_MON_SIZE)
+        pid, otid = struct.unpack_from('<II', raw)
+        decrypted = decrypt_gen3_box_data(raw)
+        if decrypted is None:
+            species_out, iv_word, ok = 0, 0, False
+        else:
+            species_out = struct.unpack_from('<H', decrypted, 0)[0]
+            iv_word = struct.unpack_from('<I', decrypted, 40)[0]
+            ok = True
+        return GeneratedMon(raw, pid, otid, species_out, iv_word, ok,
+                            self.read_u32(self.sym.rng_value), instructions, self.last_random_calls)
 
     def create_mon(self, *, seed: int, species: int, level: int, tid: int, sid: int,
                    fixed_iv: int = USE_RANDOM_IVS, has_fixed_personality: bool = False,

@@ -2149,6 +2149,10 @@ class ThumbAsm:
     def bl(self, target_offset: int) -> None:
         self.code.extend(encode_thumb_bl(self.here(), target_offset))
 
+    def bl_label(self, label: str) -> None:
+        self.fixups.append((len(self.code), "bl", label))
+        self.hw(0xF000, 0xF800)
+
     def ldr_lit(self, rd: int, name: str, value: int) -> None:
         if name not in dict(self.literals):
             self.literals.append((name, value & 0xFFFFFFFF))
@@ -2169,6 +2173,9 @@ class ThumbAsm:
                 if not -128 <= delta <= 127:
                     raise ValueError(f"conditional branch to {label} out of range")
                 value = 0xD000 | (int(kind[5:]) << 8) | (delta & 0xFF)
+            elif kind == "bl":
+                self.code[pos:pos + 4] = encode_thumb_bl(addr, target)
+                continue
             elif kind == "b":
                 delta = (target - (addr + 4)) >> 1
                 if not -1024 <= delta <= 1023:
@@ -2446,12 +2453,368 @@ def patch_data_pidloop(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[s
     data[cave:cave + len(hook)] = hook
     data[site.pid_site:site.pid_site + PIDLOOP_SITE_SIZE] = build_pidloop_site_patch(
         site, cave + PIDLOOP_HOOK_ENTRY, call_via_r1)
-    return [
+    changes = []
+    if spec.game_code in {"BPRE", "BPGE"}:
+        changes = patch_wild(data, spec, plan, site)
+    return changes + [
         f"0x{site.pid_site:06X}: CreateBoxMon personality -> pidloop hook at 0x{cave:06X} "
         f"({len(hook)} bytes in end-of-ROM free space, via _call_via_r1 at 0x{call_via_r1:06X}; "
         f"up to {plan.reroll_attempts} PID pairs, otIdType in r{site.ot_type_reg}, "
         f"{'gSaveBlock2Ptr' if site.save_block2_indirect else 'gSaveBlock2'} 0x{site.save_block2_ptr:08X}, "
         f"gRngValue 0x{site.rng_value:08X})",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Wild encounters (Method H), FireRed / LeafGreen.
+#
+# Retail chain (pret pokefirered src/wild_encounter.c, src/pokemon.c):
+#     TryGenerateWildMon(info, area, flags) / GenerateFishingEncounter(info, rod)
+#       slot  = ChooseWildMonIndex_*()          1 Random()
+#       level = ChooseWildMonLevel(&slot)       1 Random()
+#       repel check (TryGenerateWildMon, flags == WILD_CHECK_REPEL; no RNG)
+#       GenerateWildMon: nature = Random() % 25, then Random32() pairs until
+#       pid % 25 == nature (CreateMonWithNature), then the IVs in CreateBoxMon.
+#
+# A reroll that kept the slot and level would be visible: tracing back from
+# the PID would find nature-matching pairs vanilla would have stopped at, or
+# slot/level calls that do not match. So each attempt restarts the whole chain
+# from the slot roll, exactly as vanilla would at a later RNG state.
+#
+# The hook runs at the entry of both functions:
+#   1. Dry-run attempts with the game's own slot, level and repel functions
+#      and the same nature/PID loop, interrupts masked per attempt. Each
+#      attempt starts where the previous one ended.
+#   2. If vanilla's own first attempt is blocked by repel or is Unown, change
+#      nothing. Later blocked or Unown attempts are skipped without counting.
+#   3. Restore vanilla's frame phase (as in pidloop), write the chosen start
+#      state to gRngValue and run the original function unchanged.
+# ---------------------------------------------------------------------------
+
+SPECIES_UNOWN = 0xC9
+WILD_MAX_ITERATION_FACTOR = 4  # cap on dry-run attempts, including skipped ones
+
+
+@dataclass(frozen=True)
+class WildSites:
+    try_generate: int      # TryGenerateWildMon
+    fishing: int           # GenerateFishingEncounter
+    generate: int          # GenerateWildMon
+    land_index: int        # ChooseWildMonIndex_Land
+    water_index: int       # ChooseWildMonIndex_WaterRock
+    fishing_index: int     # ChooseWildMonIndex_Fishing
+    level: int             # ChooseWildMonLevel
+    repel: int             # IsWildLevelAllowedByRepel
+    random: int            # Random
+    umod: int              # __umodsi3
+    enemy_party: int       # gEnemyParty (for tooling)
+
+
+def _bl_targets(data: bytearray, start: int, end: int) -> list[tuple[int, int]]:
+    out = []
+    off = start
+    while off < end:
+        try:
+            out.append((off, decode_thumb_bl_target(data, off)))
+            off += 4
+        except ValueError:
+            off += 2
+    return out
+
+
+def _bl_callers(data: bytearray, target: int, start: int, end: int) -> list[int]:
+    hw = memoryview(bytes(data[start:end + 4])).cast("H")
+    out = []
+    for i in range(len(hw) - 1):
+        a = hw[i]
+        if (a & 0xF800) != 0xF000:
+            continue
+        b = hw[i + 1]
+        if (b & 0xF800) != 0xF800:
+            continue
+        delta = ((a & 0x7FF) << 12) | ((b & 0x7FF) << 1)
+        if delta & 0x400000:
+            delta -= 0x800000
+        if start + 2 * i + 4 + delta == target:
+            out.append(start + 2 * i)
+    return out
+
+
+def _function_start(data: bytearray, inside: int, limit: int = 0x200) -> int:
+    """Nearest preceding `push {..., lr}` (0xB5xx)."""
+    for off in range(inside, max(0, inside - limit), -2):
+        if (read_halfword(data, off) & 0xFF00) == 0xB500:
+            return off
+    raise ValueError(f"wild: no function prologue before 0x{inside:06X}")
+
+
+def find_wild_sites(data: bytearray, spec: RomSpec, random_target: int) -> WildSites:
+    if spec.game_code not in {"BPRE", "BPGE"}:
+        raise ValueError("wild encounters are only supported on FireRed/LeafGreen so far.")
+    create_mon = find_create_mon_start(data, canonical_cmp_site(spec).offset)
+    with_nature = create_mon + FIXED_WRAPPER_LAYOUTS[0].start_delta  # CreateMonWithNature
+    if not _match_halfwords(data, with_nature, FIXED_WRAPPER_LAYOUTS[0].start_sig):
+        raise ValueError("wild: CreateMonWithNature not where expected.")
+
+    callers = _bl_callers(data, with_nature, max(0, with_nature - 0x100000), min(len(data) - 4, with_nature + 0x100000))
+    generate = None
+    umod = None
+    for call in callers:
+        start = _function_start(data, call)
+        bls = _bl_targets(data, start, call)
+        # GenerateWildMon: ... bl Random; ...; movs r1,#25; bl __umodsi3; ...; bl CreateMonWithNature
+        rnd = [o for o, t in bls if t == random_target]
+        if rnd and read_halfword(data, call - 0x16) == 0x2119:
+            generate = start
+            umod = decode_thumb_bl_target(data, call - 0x14)
+            break
+    if generate is None:
+        raise ValueError("wild: could not find GenerateWildMon.")
+    if read_halfword(data, generate + 0x14) != 0x2CC9:  # cmp r4,#SPECIES_UNOWN
+        raise ValueError("wild: GenerateWildMon does not have the expected Unown check.")
+    literal = ((generate + 0x2A) & ~3) + ((read_halfword(data, generate + 0x2A) & 0xFF) << 2)
+    enemy_party = int.from_bytes(data[literal:literal + 4], "little")
+
+    gen_callers = _bl_callers(data, generate, max(0, generate - 0x2000), min(len(data) - 4, generate + 0x2000))
+    try_generate = fishing = None
+    land = water = fish_index = level = repel = None
+    for call in gen_callers:
+        start = _function_start(data, call)
+        targets = [t for _, t in _bl_targets(data, start, call)]
+        if len(targets) == 4:  # land, water/rock, level, repel
+            try_generate = start
+            land, water, level, repel = targets
+        elif len(targets) == 2:  # fishing index, level
+            fishing = start
+            fish_index, fish_level = targets
+    if None in (try_generate, fishing) or fish_level != level:
+        raise ValueError("wild: could not identify TryGenerateWildMon / GenerateFishingEncounter.")
+    return WildSites(try_generate, fishing, generate, land, water, fish_index, level, repel,
+                     random_target, umod, enemy_party)
+
+
+def _displaced(data: bytearray, start: int, length: int) -> bytes:
+    """Prologue bytes moved into the hook; must not depend on their address."""
+    for off in range(start, start + length, 2):
+        hw = read_halfword(data, off)
+        if (hw & 0xF800) in (0x4800, 0xA000, 0xD000, 0xD800, 0xE000, 0xF000, 0xF800) or (hw & 0xFF00) == 0x4700:
+            raise ValueError(f"wild: prologue at 0x{off:06X} is position dependent.")
+    return bytes(data[start:start + length])
+
+
+def _entry_patch(entry: int, target: int) -> bytes:
+    """`ldr r3,=target|1; bx r3` at a function entry (r3 is not an argument)."""
+    out = bytearray()
+    lit = (entry + 4 + 3) & ~3
+    out += (0x4B00 | ((lit - ((entry + 4) & ~3)) >> 2)).to_bytes(2, "little")
+    out += (0x4718).to_bytes(2, "little")
+    while entry + len(out) < lit:
+        out += (0x46C0).to_bytes(2, "little")
+    out += ((ROM_EXEC_BASE + target) | 1).to_bytes(4, "little")
+    return bytes(out)
+
+
+def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSite, attempts: int) -> tuple[bytes, int, int]:
+    """Returns (code, TryGenerateWildMon stub offset, fishing stub offset)."""
+    try_len = len(_entry_patch(wild.try_generate, 0))
+    fish_len = len(_entry_patch(wild.fishing, 0))
+    a = ThumbAsm(cave)
+    fn = lambda off: (ROM_EXEC_BASE + off) | 1
+
+    def call(name: str, target: int) -> None:  # call a game function through `bx r3`
+        a.ldr_lit(3, name, fn(target))
+        a.bl_label("call_r3")
+
+    a.label("call_r3")
+    a.hw(0x4718, 0x46C0)                                   # bx r3; nop
+
+    # Entry stubs: run the search, then the displaced prologue, then resume.
+    for kind, entry, length in ((0, wild.try_generate, try_len), (1, wild.fishing, fish_len)):
+        a.label(f"stub{kind}")
+        a.hw(0xB507)                                       # push {r0,r1,r2,lr}
+        if kind == 1:
+            a.hw(0x2200)                                   # movs r2,#0 (no repel check)
+        a.hw(0x2300 | kind)                                # movs r3,#kind
+        a.bl_label("search")
+        a.hw(0xBC0F, 0x469E)                               # pop {r0-r3}; mov lr,r3
+        for off in range(0, length, 2):
+            a.hw(read_halfword(data, entry + off))
+        _displaced(data, entry, length)
+        a.ldr_lit(3, f"resume{kind}", fn(entry + length))
+        a.hw(0x4718)                                       # bx r3
+
+    # search(info, area_or_rod, flags, kind). Frame: [0]info [4]area [8]flags
+    # [12]tid^sid [16]kind [20]start scanline [24]s0 [28]slot/level needed
+    a.label("search")
+    a.hw(0xB5F0, 0xB088)                                   # push {r4-r7,lr}; sub sp,#32
+    a.hw(0x9000, 0x9101, 0x9202, 0x9304)                   # str r0-r3 -> [sp,#0/4/8/16]
+    # [28] = 1 if slot and level matter: repel check, an Unown slot, or an
+    # area TryGenerateWildMon handles without a slot roll.
+    a.hw(0x2501, 0x9802, 0x2801); a.b_cond(COND_EQ, "ns_done")   # repel
+    a.hw(0x9804, 0x210A, 0x2800); a.b_cond(COND_NE, "count")     # fishing: 10 slots
+    a.hw(0x9801, 0x210C, 0x2800); a.b_cond(COND_EQ, "count")     # land: 12 slots
+    a.hw(0x2105, 0x2801); a.b_cond(COND_EQ, "count")             # water: 5 slots
+    a.hw(0x2802); a.b_cond(COND_EQ, "count")                     # rocks: 5 slots
+    a.b("ns_done")
+    a.label("count")
+    a.hw(0x9800, 0x6840, 0x3002)                           # r0 = &info->wildPokemon[0].species
+    a.label("unown_scan")
+    a.hw(0x8802, 0x2AC9); a.b_cond(COND_EQ, "ns_done")
+    a.hw(0x3004, 0x3901); a.b_cond(COND_NE, "unown_scan")
+    a.hw(0x2500)                                           # movs r5,#0
+    a.label("ns_done")
+    a.hw(0x9507)                                           # str r5,[sp,#28]
+    a.ldr_lit(0, "vcount", REG_VCOUNT_ADDR)
+    a.hw(0x8800, 0x9005)                                   # ldrh r0,[r0]; str r0,[sp,#20]
+    a.ldr_lit(0, "sb2", pid.save_block2_ptr)
+    if pid.save_block2_indirect:
+        a.hw(0x6800)                                       # ldr r0,[r0]
+    a.hw(0x7A81, 0x7AC2, 0x0212, 0x4311)                   # r1 = TID
+    a.hw(0x7B02, 0x7B43, 0x021B, 0x431A)                   # r2 = SID
+    a.hw(0x4051, 0x9103)                                   # eors r1,r2; str r1,[sp,#12]
+    a.ldr_lit(0, "rng", pid.rng_value)
+    a.hw(0x6806, 0x9606)                                   # ldr r6,[r0]; str r6,[sp,#24] (s0)
+    a.ldr_lit(7, "attempts", attempts)
+    a.ldr_lit(4, "maxiter", attempts * WILD_MAX_ITERATION_FACTOR)
+    # Attempt 0 is vanilla's own attempt.
+    a.ldr_lit(1, "rng", pid.rng_value)
+    a.hw(0x600E, 0xA800)                                   # str r6,[r1]; add r0,sp,#0
+    a.bl_label("eval")
+    a.hw(0x2801); a.b_cond(COND_NE, "use_s0")              # invalid or already shiny: vanilla
+    a.hw(0x3F01); a.b_cond(COND_EQ, "use_s0")              # subs r7,#1 (one attempt allowed)
+    a.ldr_lit(1, "rng", pid.rng_value)
+    a.hw(0x680E)                                           # ldr r6,[r1] (next start)
+    a.label("loop")
+    a.ldr_lit(1, "rng", pid.rng_value)
+    a.hw(0x600E, 0xA800)                                   # str r6,[r1]; add r0,sp,#0
+    a.bl_label("eval")
+    a.hw(0x2802); a.b_cond(COND_EQ, "commit")              # shiny: commit r6
+    a.ldr_lit(1, "rng", pid.rng_value)
+    a.hw(0x680D)                                           # ldr r5,[r1] (end state)
+    a.hw(0x2800); a.b_cond(COND_EQ, "uncounted")           # skipped attempt
+    a.hw(0x3F01); a.b_cond(COND_EQ, "use_s0")              # subs r7,#1
+    a.label("uncounted")
+    a.hw(0x1C2E)                                           # adds r6,r5,#0
+    a.hw(0x3C01); a.b_cond(COND_EQ, "use_s0")              # subs r4,#1
+    a.b("loop")
+    a.label("use_s0")
+    a.hw(0x9E06)                                           # ldr r6,[sp,#24]
+    a.label("commit")
+    # Restore vanilla's frame phase, then gRngValue = r6.
+    a.ldr_lit(1, "vcount", REG_VCOUNT_ADDR)
+    a.hw(0x9B05, 0x880A, 0x1AD2)                           # ldr r3,[sp,#20]; ldrh r2,[r1]; subs r2,r2,r3
+    a.b_cond(COND_PL, "drift")
+    a.hw(0x3200 | SCANLINES_PER_FRAME)                     # adds r2,#228
+    a.label("drift")
+    a.hw(0x2A00 | PIDLOOP_PHASE_TOLERANCE); a.b_cond(COND_LS, "store")
+    a.label("wait")
+    a.hw(0x880A, 0x429A); a.b_cond(COND_NE, "wait")        # ldrh r2,[r1]; cmp r2,r3
+    a.label("store")
+    a.ldr_lit(1, "rng", pid.rng_value)
+    a.hw(0x600E)                                           # str r6,[r1]
+    a.hw(0xB008, 0xBCF0, 0xBC01, 0x4700)                   # add sp,#32; pop {r4-r7}; pop {r0}; bx r0
+
+    # eval(frame): one dry-run attempt from the current gRngValue.
+    # Returns 0 skipped (repel/Unown), 1 not shiny, 2 shiny, and leaves
+    # gRngValue where the attempt's last PID pair ended.
+    a.label("eval")
+    a.hw(0xB5F0, 0xB082, 0x1C07)                           # push {r4-r7,lr}; sub sp,#8; adds r7,r0,#0
+    a.ldr_lit(0, "ime", REG_IME_ADDR)
+    a.hw(0x8801, 0x9100, 0x2100, 0x8001)                   # save IME; IME = 0
+    a.hw(0x9701)                                           # str r7,[sp,#4]
+    a.hw(0x69F8, 0x2800); a.b_cond(COND_EQ, "fast")        # ldr r0,[r7,#28]; need slot/level?
+    # Slow path: the game's own slot, level and repel functions.
+    a.hw(0x2600)                                           # movs r6,#0 (slot)
+    a.hw(0x6938, 0x2800); a.b_cond(COND_NE, "fish")        # ldr r0,[r7,#16]; kind?
+    a.hw(0x6878, 0x2800); a.b_cond(COND_NE, "not_land")    # ldr r0,[r7,#4]; area
+    call("land", wild.land_index)
+    a.hw(0x1C06); a.b("have_slot")
+    a.label("not_land")
+    a.hw(0x2801); a.b_cond(COND_EQ, "water")
+    a.hw(0x2802); a.b_cond(COND_NE, "have_slot")
+    a.label("water")
+    call("water", wild.water_index)
+    a.hw(0x1C06); a.b("have_slot")
+    a.label("fish")
+    a.hw(0x6878)                                           # ldr r0,[r7,#4] (rod)
+    call("fishidx", wild.fishing_index)
+    a.hw(0x1C06)
+    a.label("have_slot")
+    a.hw(0x0636, 0x0E36)                                   # r6 &= 0xFF
+    a.hw(0x683D, 0x686D, 0x00B0, 0x182D)                   # r5 = info->wildPokemon + slot*4
+    a.hw(0x1C28)                                           # adds r0,r5,#0
+    call("level", wild.level)
+    a.hw(0x0604, 0x0E24)                                   # r4 = level & 0xFF
+    a.hw(0x68B8, 0x2801); a.b_cond(COND_NE, "no_repel")    # ldr r0,[r7,#8]; flags == 1?
+    a.hw(0x1C20)                                           # adds r0,r4,#0
+    call("repel", wild.repel)
+    a.hw(0x0600, 0x2800); a.b_cond(COND_EQ, "skip")        # blocked by repel
+    a.label("no_repel")
+    a.hw(0x8868, 0x28C9); a.b_cond(COND_EQ, "skip")        # ldrh r0,[r5,#2]; Unown?
+    a.ldr_lit(1, "rng", pid.rng_value)
+    a.hw(0x6808)                                           # ldr r0,[r1] (state after slot and level)
+    a.ldr_lit(2, "mul", LCG_MULTIPLIER)
+    a.ldr_lit(3, "inc", LCG_INCREMENT)
+    a.b("nature")
+    # Fast path: slot and level cannot matter, so step over their two calls.
+    a.label("fast")
+    a.ldr_lit(1, "rng", pid.rng_value)
+    a.hw(0x6808)                                           # ldr r0,[r1]
+    a.ldr_lit(2, "mul", LCG_MULTIPLIER)
+    a.ldr_lit(3, "inc", LCG_INCREMENT)
+    a.hw(0x4350, 0x18C0, 0x4350, 0x18C0)                   # two LCG steps
+
+    def mod25_r1() -> None:                                # r1 %= 25 for r1 <= 65656; clobbers r7
+        a.ldr_lit(7, "k2621", 2621)
+        a.hw(0x434F, 0x0C3F)                               # q = (r1 * 2621) >> 16
+        a.hw(0x1BC9, 0x00FF, 0x1BC9, 0x007F, 0x1BC9)       # r1 -= 25q (q + 8q + 16q)
+        a.hw(0x2919)                                       # cmp r1,#25
+        label = f"m{len(a.code)}"
+        a.b_cond(0x3, label)                               # blo
+        a.hw(0x3919)                                       # subs r1,#25
+        a.label(label)
+
+    a.label("nature")
+    a.hw(0x4350, 0x18C0, 0x0C01)                           # step; r1 = Random() value
+    mod25_r1()
+    a.hw(0x1C0E)                                           # r6 = nature
+    a.label("pid")
+    a.hw(0x4350, 0x18C0, 0x0C04)                           # step; r4 = PID low
+    a.hw(0x4350, 0x18C0, 0x0C05)                           # step; r5 = PID high
+    a.hw(0x210B, 0x4369, 0x1909)                           # r1 = high*11 + low   (65536 = 11 mod 25)
+    a.hw(0x0C0F, 0x0409, 0x0C09)                           # r7 = r1 >> 16; r1 &= 0xFFFF
+    a.hw(0x19C9, 0x007F, 0x19C9, 0x00BF, 0x19C9)           # r1 += 11 * r7
+    mod25_r1()
+    a.hw(0x42B1); a.b_cond(COND_NE, "pid")                 # until pid % 25 == nature
+    a.ldr_lit(1, "rng", pid.rng_value)
+    a.hw(0x6008, 0x9F01)                                   # gRngValue = state; ldr r7,[sp,#4]
+    a.hw(0x1C28, 0x4060, 0x68F9, 0x4048, 0x2201, 0x2807)   # r0 = hi^lo^(tid^sid); r2 = 1; cmp r0,#7
+    a.b_cond(0x8, "done")                                  # bhi done (not shiny)
+    a.hw(0x2202); a.b("done")                              # shiny
+    a.label("skip")
+    a.hw(0x2200)                                           # movs r2,#0
+    a.label("done")
+    a.ldr_lit(0, "ime", REG_IME_ADDR)
+    a.hw(0x9900, 0x8001)                                   # restore IME
+    a.hw(0x1C10)                                           # adds r0,r2,#0
+    a.hw(0xB002, 0xBCF0, 0xBC02, 0x4708)                   # add sp,#8; pop {r4-r7}; pop {r1}; bx r1
+    code = a.finish()
+    return code, a.labels["stub0"], a.labels["stub1"]
+
+
+def patch_wild(data: bytearray, spec: RomSpec, plan: OddsPlan, pid: PidLoopSite) -> list[str]:
+    wild = find_wild_sites(data, spec, pid.random_target)
+    size = len(build_wild_hook(0, data, wild, pid, plan.reroll_attempts)[0])
+    cave = find_free_space(data, size)
+    code, stub_try, stub_fish = build_wild_hook(cave, data, wild, pid, plan.reroll_attempts)
+    try_patch = _entry_patch(wild.try_generate, stub_try)
+    fish_patch = _entry_patch(wild.fishing, stub_fish)
+    data[cave:cave + len(code)] = code
+    data[wild.try_generate:wild.try_generate + len(try_patch)] = try_patch
+    data[wild.fishing:wild.fishing + len(fish_patch)] = fish_patch
+    return [
+        f"0x{wild.try_generate:06X}/0x{wild.fishing:06X}: TryGenerateWildMon / GenerateFishingEncounter "
+        f"-> wild hook at 0x{cave:06X} ({len(code)} bytes; up to {plan.reroll_attempts} attempts)",
     ]
 
 

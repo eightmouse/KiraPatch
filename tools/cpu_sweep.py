@@ -305,6 +305,130 @@ def leak_test(patched: Gen3Cpu, plan, pairs: int, rng_seed: int, species: int, l
     }
 
 
+LCG_MUL = 0x41C64E6D
+LCG_ADD = 0x6073
+
+
+def lcg_distance(start: int, target: int) -> int:
+    """k such that advancing `start` k times gives `target` (full-period LCG mod 2^32).
+
+    A jump of 2^i steps flips bit i of the state and leaves lower bits alone,
+    so k can be read off one bit at a time.
+    """
+    mul, add, state, k = LCG_MUL, LCG_ADD, start, 0
+    for bit in range(32):
+        if (state ^ target) & (1 << bit):
+            state = (state * mul + add) & 0xFFFFFFFF
+            k |= 1 << bit
+        add = (add * (mul + 1)) & 0xFFFFFFFF
+        mul = (mul * mul) & 0xFFFFFFFF
+    if state != target:
+        raise ValueError('states are not on the same LCG cycle')
+    return k
+
+
+def sweep_wild(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed: int,
+               max_failures: int = 20, repel_lead_level: int = 0, table: int | None = None,
+               area: int = 0, rod: int | None = None, map_num: int | None = None) -> dict:
+    """Wild encounters (Method H) on the ROM's sample land table.
+
+    For each encounter: the patched Pokemon must be byte-identical to vanilla
+    TryGenerateWildMon started from the state the hook committed; that state
+    must be a later point of the same RNG sequence; a changed start state is
+    only allowed for a shiny; and a non-shiny result must be vanilla's own.
+    Half the encounters use the repel flag, which takes the hook's slow path
+    through the game's slot/level/repel functions. With repel_lead_level, a
+    repel is active and the lead is that level: when vanilla's own attempt is
+    blocked there must be no encounter, exactly as in vanilla.
+    """
+    picker = random.Random(rng_seed)
+    failures: list[dict] = []
+    shinies = rerolled = vanilla_shiny = checked = blocked = 0
+    repel = dict(repel_steps=100, lead_level=repel_lead_level) if repel_lead_level else {}
+    where = dict(info=table, area=area, fishing_rod=rod, map_num=map_num)
+    max_distance = 0
+    started = time.perf_counter()
+    for i in range(seeds):
+        seed = picker.getrandbits(32)
+        tid, sid = picker.getrandbits(16), picker.getrandbits(16)
+        flags = i % 2 if rod is None else 0
+        mon = patched.generate_wild(seed=seed, tid=tid, sid=sid, flags=flags, **repel, **where)
+        checked += 1
+        problems = []
+        commit = mon.commit_state
+        if commit is None:
+            problems.append('hook did not commit an RNG state')
+            commit = seed
+        ref = vanilla.generate_wild(seed=commit, tid=tid, sid=sid, flags=flags, **repel, **where)
+        if ref.raw != mon.raw or ref.rng_after != mon.rng_after or ref.encounter != mon.encounter:
+            problems.append('differs from vanilla at the committed state')
+        if not mon.encounter:
+            blocked += 1
+            first = vanilla.generate_wild(seed=seed, tid=tid, sid=sid, flags=flags, **repel, **where)
+            if first.encounter or commit != seed:
+                problems.append('no encounter although vanilla had one')
+        if flags and repel and mon.encounter and mon.raw[84] < repel_lead_level:
+            problems.append(f'level {mon.raw[84]} below the repel lead level')
+        distance = lcg_distance(seed, commit)
+        max_distance = max(max_distance, distance)
+        if mon.is_shiny and mon.encounter:
+            shinies += 1
+        if commit != seed:
+            rerolled += 1
+            if not mon.is_shiny:
+                problems.append('start state changed without a shiny result')
+        elif mon.is_shiny and mon.encounter:
+            vanilla_shiny += 1
+        if not mon.checksum_valid:
+            problems.append('checksum')
+        if problems:
+            failures.append({'index': i, 'seed': f'0x{seed:08X}', 'tid': tid, 'sid': sid, 'flags': flags,
+                             'commit': f'0x{commit:08X}', 'problems': problems})
+            if len(failures) >= max_failures:
+                break
+    elapsed = time.perf_counter() - started
+
+    cost = []
+    for i in range(6):
+        seed = picker.getrandbits(32)
+        tid, sid = picker.getrandbits(16), picker.getrandbits(16)
+        m = patched.generate_wild(seed=seed, tid=tid, sid=sid, flags=i % 2 if rod is None else 0,
+                                  count_instructions=True, **where)
+        cost.append({'flags': i % 2, 'shiny': m.is_shiny, 'instructions': m.instructions})
+    v = vanilla.generate_wild(seed=1, tid=1, sid=2, flags=0, count_instructions=True)
+
+    encounters = checked - blocked
+    lo, hi = wilson(shinies, encounters)
+    target = 1.0 / plan.effective_one_in
+    return {
+        'mode': 'wild',
+        'patch_mode': plan.applied_mode,
+        'rom': patched.sym.name,
+        'table': f'0x{(table or patched.sym.sample_land_info):08X}',
+        'area': 'fishing' if rod is not None else {0: 'land', 1: 'water', 2: 'rocks'}.get(area, area),
+        'rod': rod,
+        'requested_odds': plan.requested_odds,
+        'planned_one_in': round(plan.effective_one_in, 2),
+        'max_attempts': plan.reroll_attempts,
+        'seeds_checked': checked,
+        'sweep_rng_seed': rng_seed,
+        'shinies': shinies,
+        'measured_one_in': round(encounters / shinies, 2) if shinies else None,
+        'measured_one_in_99pct': [round(1 / hi, 1) if hi else None, round(1 / lo, 1) if lo else None],
+        'rate_consistent_with_plan': lo <= target <= hi,
+        'rerolled': rerolled,
+        'repel_lead_level': repel_lead_level or None,
+        'no_encounter_repel_blocked': blocked,
+        'vanilla_already_shiny': vanilla_shiny,
+        'max_rng_distance': max_distance,
+        'vanilla_instructions': v.instructions,
+        'cost_samples': cost,
+        'failures': failures,
+        'passed': not failures and checked == seeds,
+        'seconds': round(elapsed, 1),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('rom', type=Path)
@@ -318,11 +442,28 @@ def main() -> int:
     ap.add_argument('--leak-pairs', type=int, default=200, help='back-to-back call pairs for the leak test')
     ap.add_argument('--passthrough-cases', type=int, default=300,
                     help='trade / enemy-trainer / fixed-personality cases that must stay vanilla')
+    ap.add_argument('--wild', action='store_true', help='sweep wild encounters (Method H) instead of CreateMon')
+    ap.add_argument('--repel-lead-level', type=int, default=0,
+                    help='wild: repel active with a lead of this level')
+    ap.add_argument('--table', help='wild: WildPokemonInfo address (default: the ROM sample land table)')
+    ap.add_argument('--area', type=int, default=0, help='wild: 0 land, 1 water, 2 rocks')
+    ap.add_argument('--rod', type=int, help='wild: fish with this rod (0 old, 1 good, 2 super)')
+    ap.add_argument('--map-num', type=int, help='wild: current map number (Unown chambers need it)')
     args = ap.parse_args()
 
     clean = args.rom.read_bytes()
     vanilla = Gen3Cpu(clean)
-    if args.patch_odds is None:
+    if args.wild:
+        if args.patch_odds is None:
+            raise SystemExit('--wild needs --patch-odds')
+        patched_bytes, plan, changes = patch_in_memory(clean, args.patch_odds, args.mode)
+        patched = Gen3Cpu(patched_bytes, vanilla.sym, base_rom=clean)
+        report = sweep_wild(patched, vanilla, plan, args.seeds, args.rng_seed,
+                            repel_lead_level=args.repel_lead_level,
+                            table=int(args.table, 0) if args.table else None,
+                            area=args.area, rod=args.rod, map_num=args.map_num)
+        report['patch_changes'] = changes
+    elif args.patch_odds is None:
         report = sweep_vanilla(vanilla, args.seeds, args.rng_seed, tuple(args.species), args.level)
     else:
         patched_bytes, plan, changes = patch_in_memory(clean, args.patch_odds, args.mode)

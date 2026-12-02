@@ -15,6 +15,7 @@
     "tests/test_saved_starter_validation.py",
     "tests/test_tooling_readiness.py",
     "tests/test_tooling_stabilization.py",
+    "tests/test_wild_hook.py",
     "tools/build_logo_icon.py",
     "tools/cpu_sweep.py",
     "tools/extract_gen3_party_from_save.py",
