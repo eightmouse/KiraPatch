@@ -1060,6 +1060,33 @@ def encode_thumb_b(from_addr: int, target_addr: int) -> bytes:
     return hw.to_bytes(2, "little")
 
 
+def build_generation_interrupt_guard(cave_offset: int, create_box_target: int) -> bytes:
+    """Call retail CreateBoxMon without interrupt-side RNG interleaving."""
+    # Keep interrupts enabled between attempts. Masking a whole reroll loop
+    # would unnecessarily delay audio/video servicing for many generations.
+    halfwords = [
+        0xB570,  # push {r4-r6,lr}
+        0xB084,  # sub sp,#0x10 (outgoing stack arguments)
+    ]
+    for word in range(4):
+        halfwords.extend((0x9E08 + word, 0x9600 + word))
+    literal_pos = cave_offset + 2 * len(halfwords)
+    halfwords.extend((0x4D00, 0x882C, 0x2600, 0x802E))  # r5=IME; r4=*IME; *IME=0
+    hook = bytearray(b''.join(hw.to_bytes(2, 'little') for hw in halfwords))
+    hook.extend(encode_thumb_bl(cave_offset + len(hook), create_box_target))
+    for hw in (0x802C, 0xB004, 0xBC70, 0xBC02, 0x4708):
+        hook.extend(hw.to_bytes(2, 'little'))  # restore IME, stack, registers, return
+    while len(hook) % 4:
+        hook.extend(b'\xC0\x46')
+    literal_addr = cave_offset + len(hook)
+    pc_base = (literal_pos + 4) & ~3
+    hook[literal_pos - cave_offset:literal_pos - cave_offset + 2] = (
+        0x4D00 | ((literal_addr - pc_base) // 4)
+    ).to_bytes(2, 'little')
+    hook.extend((0x04000208).to_bytes(4, 'little'))  # REG_IME
+    return bytes(hook)
+
+
 def build_canonical_create_mon_hook(
     cave_offset: int,
     retry_target: int,
@@ -2034,6 +2061,20 @@ def patch_data_canonical(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list
             f"0x{wrapper_cave_offset:06X}: wrote {len(wrapper_hook)}-byte canonical {layout.name} hook "
             f"(reroll_attempts={plan.reroll_attempts}, retry_target=0x{wrapper_retry_target:06X})"
         )
+
+    # A VBlank interrupt advances the same RNG used for PID/IV generation.
+    # Replaying full CreateMon calls changes their phase relative to VBlank;
+    # protect each retail CreateBoxMon call, not just the shiny acceptance test.
+    guard_cave = find_code_cave_near(data, primary_create_box_call, 0x40)
+    guard = build_generation_interrupt_guard(guard_cave, create_box_target)
+    data[guard_cave:guard_cave + len(guard)] = guard
+    data[primary_create_box_call:primary_create_box_call + 4] = encode_thumb_bl(
+        primary_create_box_call, guard_cave,
+    )
+    changes.append(
+        f"0x{primary_create_box_call:06X}: protected CreateBoxMon with "
+        f"{len(guard)}-byte interrupt guard at 0x{guard_cave:06X}"
+    )
 
     return changes
 

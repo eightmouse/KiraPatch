@@ -9,6 +9,12 @@ from pathlib import Path
 
 STATE_CHUNK = b'gbAs'
 
+# Stored Gen 3 IDs are not National Dex numbers for Hoenn Pokemon.
+STARTER_SPECIES_IDS = {
+    'BULBASAUR': 1, 'CHARMANDER': 4, 'SQUIRTLE': 7,
+    'TREECKO': 277, 'TORCHIC': 280, 'MUDKIP': 283,
+}
+
 # Offsets inside the decompressed mGBA GBA savestate blob.
 SEGMENTS = (
     (0x00000, 0x03000000, 0x00008000),  # IWRAM
@@ -88,8 +94,6 @@ def decrypt_gen3_box_data(mon: bytes) -> bytes | None:
         return None
     pid = int.from_bytes(mon[0:4], 'little')
     otid = int.from_bytes(mon[4:8], 'little')
-    if pid == 0 or otid == 0:
-        return None
     checksum = int.from_bytes(mon[28:30], 'little')
     key = pid ^ otid
     encrypted = [mon[32 + index * 12: 32 + (index + 1) * 12] for index in range(4)]
@@ -100,9 +104,9 @@ def decrypt_gen3_box_data(mon: bytes) -> bytes | None:
             word = int.from_bytes(chunk[index:index + 4], 'little') ^ key
             out.extend(word.to_bytes(4, 'little'))
         decrypted.append(bytes(out))
-    ordered = [b''] * 4
-    for src_index, dst_index in enumerate(SUBSTRUCT_ORDERS[pid % 24]):
-        ordered[dst_index] = decrypted[src_index]
+    # Each table entry gives the physical index of G, A, E, M respectively.
+    # It is a lookup from logical block to stored block, not the inverse.
+    ordered = [decrypted[index] for index in SUBSTRUCT_ORDERS[pid % 24]]
     data = b''.join(ordered)
     total = sum(int.from_bytes(data[index:index + 2], 'little') for index in range(0, 48, 2)) & 0xFFFF
     if total != checksum:

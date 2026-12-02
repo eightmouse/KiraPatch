@@ -10,25 +10,19 @@ import time
 from pathlib import Path
 
 from inspect_gen3_pk3 import parse_gen3_pk3
+from pkhex_headless import check_bytes, verify_runtime
+from tooling_status import require_ready
 import gui_harness
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PATCHER = REPO_ROOT / 'shiny_patcher.py'
 CAPTURE = REPO_ROOT / 'tools' / 'starter_capture.py'
-PKHEX_CHECK = REPO_ROOT / 'tools' / 'pkhex_check.py'
 CASES = REPO_ROOT / 'tools' / 'starter_cases.json'
 ARTIFACTS = REPO_ROOT / 'artifacts'
-DEFAULT_PKHEX = Path.home() / 'Desktop' / 'PKHeX' / 'PKHeX.exe'
 DEFAULT_MGBA = REPO_ROOT / 'tools' / 'mGBA-0.10.5-win64' / 'mGBA.exe'
 DEFAULT_SAVE_REUSE_JITTER_MS = 17
 DEFAULT_PRESS_INTERVAL = 0.6
 DEFAULT_RESET_WAIT = 3.0
-PKHEX_RECHECK_ATTEMPTS = (
-    {'wait': 8.0, 'retries': 4, 'retry_interval': 0.35, 'launch_retries': 3},
-    {'wait': 10.0, 'retries': 6, 'retry_interval': 0.5, 'launch_retries': 4},
-    {'wait': 12.0, 'retries': 8, 'retry_interval': 0.65, 'launch_retries': 5},
-)
-DECISIVE_PKHEX_STATUSES = {'legal', 'invalid'}
 ROM_BY_CASE = {
     'firered': REPO_ROOT / '.roms' / 'Pokemon - Fire Red.gba',
     'leafgreen': REPO_ROOT / '.roms' / 'Pokemon - Leaf Green.gba',
@@ -147,6 +141,9 @@ def build_summary(
         if row.get('capture_ok') and row.get('quicksave_write_latency_s') is not None
     ]
     return {
+        'evidence_scope': 'diagnostic_memory_candidates',
+        'signoff_eligible': False,
+        'rate_interpretation': 'Candidate-selected observations; not verified final-party shiny odds.',
         'case': args.case,
         'odds': args.odds,
         'mode': args.mode,
@@ -154,6 +151,8 @@ def build_summary(
         'attempted_iterations': len(results),
         'completed_iterations': successful_captures,
         'failed_captures': failed_captures,
+        'total_capture_attempts': sum(int(row.get('capture_attempts', 1)) for row in results),
+        'recovered_capture_failures': sum(int(row.get('capture_retries_used', 0)) for row in results if row.get('capture_ok')),
         'unique_pids': unique_pids,
         'duplicate_pids': len(pids) - unique_pids,
         'entry': args.entry,
@@ -180,48 +179,14 @@ def write_summary(path: Path, summary: dict[str, object]) -> None:
     path.write_text(json.dumps(summary, indent=2), encoding='utf-8')
 
 
-def run_pkhex_check_with_retries(pkhex_path: Path, target_pk3: Path, json_base_path: Path) -> tuple[str, Path | None, dict[str, object] | None]:
-    last_status = 'error'
-    last_json_path: Path | None = None
-    last_payload: dict[str, object] | None = None
-
-    for attempt_index, config in enumerate(PKHEX_RECHECK_ATTEMPTS, start=1):
-        json_path = json_base_path if attempt_index == 1 else json_base_path.with_name(
-            f'{json_base_path.stem}_retry{attempt_index}{json_base_path.suffix}'
-        )
-        try:
-            json_path.unlink()
-        except FileNotFoundError:
-            pass
-
-        pkhex_cmd = [
-            'python', str(PKHEX_CHECK),
-            '--pkhex', str(pkhex_path),
-            '--file', str(target_pk3),
-            '--output', str(json_path),
-            '--wait', str(config['wait']),
-            '--retries', str(config['retries']),
-            '--retry-interval', str(config['retry_interval']),
-            '--launch-retries', str(config['launch_retries']),
-        ]
-        pkhex_result = subprocess.run(pkhex_cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
-
-        payload: dict[str, object] | None = None
-        status = 'error' if pkhex_result.returncode != 0 else 'unknown'
-        if json_path.exists():
-            try:
-                payload = json.loads(json_path.read_text(encoding='utf-8'))
-                status = str(payload.get('status', 'unknown'))
-            except Exception:
-                status = 'error'
-
-        last_status = status
-        last_json_path = json_path if json_path.exists() else None
-        last_payload = payload
-        if status in DECISIVE_PKHEX_STATUSES:
-            return status, last_json_path, last_payload
-
-    return last_status, last_json_path, last_payload
+def run_pkhex_check(runtime: Path, game: str, target_pk3: Path, json_path: Path) -> tuple[str, Path, dict]:
+    if json_path.exists():
+        raise FileExistsError(f'Refusing to overwrite legality evidence: {json_path}')
+    payload = check_bytes([target_pk3.read_bytes()], game, runtime)
+    json_path.write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
+    if payload['status'] == 'error':
+        raise RuntimeError('Headless legality analysis failed; stopping instead of rerolling or opening a GUI.')
+    return payload['status'], json_path, payload
 
 
 def launch_reusable_mgba(
@@ -291,8 +256,9 @@ def main() -> int:
     parser.add_argument('--fast-forward', action='store_true', default=True, help='Use the starter_capture default fast-forward toggle')
     parser.add_argument('--no-fast-forward', dest='fast_forward', action='store_false', help='Disable focus-sensitive host fast-forward toggles during capture')
     parser.add_argument('--output-prefix', default=None)
-    parser.add_argument('--pkhex', type=Path, default=DEFAULT_PKHEX)
-    parser.add_argument('--check-shiny-pkhex', action='store_true', help='Run PKHeX only for shiny hits')
+    parser.add_argument('--pkhex-runtime', type=Path, help='Explicit pinned runtime prepared by pkhex_headless.py')
+    parser.add_argument('--tooling-ready', type=Path, help='Passing tooling_doctor.py certificate for these exact sources')
+    parser.add_argument('--check-shiny-pkhex', action='store_true', help='Check shiny candidates with pinned PKHeX.Core (no GUI)')
     parser.add_argument('--reuse-mgba', action='store_true', help='Launch one mGBA session and use Ctrl+R between iterations')
     parser.add_argument('--mgba', type=Path, default=DEFAULT_MGBA)
     parser.add_argument('--reset-mode', choices=('host', 'soft'), default='host', help='Use host Ctrl+R or in-game soft reset when reusing mGBA')
@@ -306,7 +272,21 @@ def main() -> int:
     parser.add_argument('--extract-mode', choices=('auto', 'state', 'memory'), default='auto', help='Capture from savestate, live process memory, or automatic fallback')
     parser.add_argument('--memory-retry-timeout', type=float, default=2.0, help='Seconds to keep retrying process-memory extraction after the scripted input sequence')
     parser.add_argument('--memory-retry-interval', type=float, default=0.1, help='Seconds between process-memory extraction retries')
+    parser.add_argument('--capture-retries', type=int, default=0, help='Retry a failed fresh-launch capture this many extra times before counting the iteration as failed')
+    parser.add_argument('--diagnostic-candidates', action='store_true', help='Acknowledge that scanned memory copies cannot certify the final delivered starter')
     args = parser.parse_args()
+
+    if not args.diagnostic_candidates:
+        parser.error('This runner scans diagnostic memory candidates. Use --diagnostic-candidates for investigation; use extract_gen3_party_from_save.py for persisted party evidence.')
+    if args.capture_retries < 0:
+        parser.error('--capture-retries must be nonnegative.')
+    if args.tooling_ready is None or args.pkhex_runtime is None:
+        parser.error('Diagnostic emulator runs require --tooling-ready and --pkhex-runtime.')
+    require_ready(args.tooling_ready, args.pkhex_runtime)
+    if args.check_shiny_pkhex:
+        if args.pkhex_runtime is None:
+            parser.error('--check-shiny-pkhex requires --pkhex-runtime; GUI checking is retired.')
+        verify_runtime(args.pkhex_runtime)
 
     if args.reuse_mgba and args.entry != 'save':
         raise SystemExit('--reuse-mgba currently requires --entry save.')
@@ -330,6 +310,7 @@ def main() -> int:
     resolved_extract_mode = str(prefer_profile_value(args.extract_mode, parser.get_default('extract_mode'), odds_profile.get('extract_mode')))
     resolved_memory_retry_timeout = float(prefer_profile_value(args.memory_retry_timeout, parser.get_default('memory_retry_timeout'), odds_profile.get('memory_retry_timeout')))
     resolved_memory_retry_interval = float(prefer_profile_value(args.memory_retry_interval, parser.get_default('memory_retry_interval'), odds_profile.get('memory_retry_interval')))
+    resolved_capture_retries = int(prefer_profile_value(args.capture_retries, parser.get_default('capture_retries'), odds_profile.get('capture_retries')))
     effective_jitter_ms = args.launch_jitter_step_ms
     if effective_jitter_ms is None:
         effective_jitter_ms = profile_launch_jitter_step_ms
@@ -432,10 +413,25 @@ def main() -> int:
                 capture_cmd.extend(['--attach-running', '--mgba-pid', str(mgba_proc.pid)])
                 if index > 1 or args.reuse_reset_first:
                     capture_cmd.extend(['--reset-before-capture', '--reset-mode', args.reset_mode, '--reset-wait', str(iter_reset_wait)])
-            capture_result = subprocess.run(capture_cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+            capture_attempts = 0
+            capture_result = None
+            while True:
+                capture_attempts += 1
+                capture_result = subprocess.run(capture_cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+                if capture_result.returncode == 0:
+                    break
+                if args.reuse_mgba or capture_attempts >= (resolved_capture_retries + 1):
+                    break
+            if capture_result is None:
+                raise RuntimeError('Capture subprocess was not started.')
             if capture_result.returncode != 0:
                 failure_text = ((capture_result.stdout or '') + (capture_result.stderr or '')).strip()
-                results.append({'iteration': index, 'capture_ok': False, 'error': failure_text})
+                results.append({
+                    'iteration': index,
+                    'capture_ok': False,
+                    'error': failure_text,
+                    'capture_attempts': capture_attempts,
+                })
                 last_success_pid = None
                 duplicate_streak = 0
                 if args.reuse_mgba and save_source is not None:
@@ -507,6 +503,8 @@ def main() -> int:
             row = {
                 'iteration': index,
                 'capture_ok': True,
+                'capture_attempts': capture_attempts,
+                'capture_retries_used': max(capture_attempts - 1, 0),
                 'pk3': str(pk3),
                 'pid': pid_text,
                 'shiny_xor': mon.shiny_xor,
@@ -532,10 +530,10 @@ def main() -> int:
                     shiny_pk3 = ARTIFACTS / f'{prefix}_shiny_{index:03d}{suffix}.pk3'
                     shutil.copyfile(shiny_candidate_pk3, shiny_pk3)
                     copied_shiny_pk3s.append(str(shiny_pk3))
-                    if not (args.check_shiny_pkhex and args.pkhex.exists()):
+                    if not args.check_shiny_pkhex:
                         continue
                     pkhex_json = ARTIFACTS / f'{prefix}_shiny_{index:03d}{suffix}.json'
-                    last_pkhex_status, resolved_pkhex_json, payload = run_pkhex_check_with_retries(args.pkhex, shiny_pk3, pkhex_json)
+                    last_pkhex_status, resolved_pkhex_json, payload = run_pkhex_check(args.pkhex_runtime, args.case, shiny_pk3, pkhex_json)
                     if resolved_pkhex_json is not None:
                         last_pkhex_json = str(resolved_pkhex_json)
                     if last_pkhex_status == 'legal':
@@ -547,7 +545,7 @@ def main() -> int:
                         legal_shiny_found = True
                         break
                 row['shiny_pk3s'] = copied_shiny_pk3s
-                if args.check_shiny_pkhex and args.pkhex.exists():
+                if args.check_shiny_pkhex:
                     if not legal_shiny_found:
                         row['pkhex_status'] = last_pkhex_status
                         if last_pkhex_json is not None:

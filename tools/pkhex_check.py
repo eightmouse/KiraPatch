@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import ctypes
+import os
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,11 @@ DIB_RGB_COLORS = 0
 LEGALITY_REGION = (0, 48, 40, 92)
 BLANK_PKHEX_TITLE_TOKENS = ('SAV9ZA-MD', 'Legends: Z-A')
 BLANK_EDITOR_FIELDS = {'00000000', 'Gholdengo'}
+ERROR_WINDOW_TOKENS = ('error',)
+GDI_ERROR_TOKENS = (
+    'A generic error occurred in GDI+.',
+    'An error occurred in PKHeX.',
+)
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -190,6 +196,11 @@ def collect_editor_edits(window) -> list[str]:
 
 
 def infer_load_status(window_title: str, edit_values: list[str]) -> str:
+    normalized_title = window_title.strip().lower()
+    if normalized_title in ERROR_WINDOW_TOKENS:
+        joined = '\n'.join(edit_values)
+        if any(token in joined for token in GDI_ERROR_TOKENS):
+            return 'launch_error'
     if any(token in window_title for token in BLANK_PKHEX_TITLE_TOKENS):
         if BLANK_EDITOR_FIELDS.issubset(set(edit_values)):
             return 'load_failed'
@@ -207,6 +218,9 @@ def prepare_pkhex_cfg(pkhex_path: Path) -> tuple[Path | None, str | None]:
         return cfg_path, None
 
     startup = payload.setdefault('Startup', {})
+    display = payload.setdefault('Display', {})
+    hover = payload.setdefault('Hover', {})
+    sounds = payload.setdefault('Sounds', {})
     changed = False
     if startup.get('TryDetectRecentSave', True):
         startup['TryDetectRecentSave'] = False
@@ -220,9 +234,30 @@ def prepare_pkhex_cfg(pkhex_path: Path) -> tuple[Path | None, str | None]:
     if not startup.get('SkipSplashScreen', False):
         startup['SkipSplashScreen'] = True
         changed = True
+    if not display.get('DisableScalingDpi', False):
+        display['DisableScalingDpi'] = True
+        changed = True
+    if hover.get('HoverSlotShowPreview', True):
+        hover['HoverSlotShowPreview'] = False
+        changed = True
+    if hover.get('HoverSlotShowEncounter', True):
+        hover['HoverSlotShowEncounter'] = False
+        changed = True
+    if hover.get('HoverSlotPlayCry', True):
+        hover['HoverSlotPlayCry'] = False
+        changed = True
+    if sounds.get('PlaySoundSAVLoad', True):
+        sounds['PlaySoundSAVLoad'] = False
+        changed = True
+    if sounds.get('PlaySoundLegalityCheck', True):
+        sounds['PlaySoundLegalityCheck'] = False
+        changed = True
 
     if changed:
-        cfg_path.write_text(json.dumps(payload, indent=2), encoding='utf-8')
+        try:
+            cfg_path.write_text(json.dumps(payload, indent=2), encoding='utf-8')
+        except OSError:
+            return cfg_path, None
     return cfg_path, original_text
 
 
@@ -246,17 +281,71 @@ def stage_pkhex_runtime(pkhex_path: Path) -> tuple[tempfile.TemporaryDirectory[s
     return tempdir, staged_exe
 
 
-def sample_pkhex_launch(staged_pkhex: Path, target_file: Path, args) -> dict[str, object]:
-    proc = subprocess.Popen([str(staged_pkhex), str(target_file)], cwd=staged_pkhex.parent)
+def launch_with_retries(
+    pkhex_exe: Path,
+    target_file: Path,
+    args,
+    extra_env: dict[str, str] | None = None,
+    *,
+    start_with_file: bool = True,
+) -> dict[str, object]:
+    result: dict[str, object] | None = None
+    for attempt in range(max(1, args.launch_retries)):
+        result = sample_pkhex_launch(pkhex_exe, target_file, args, extra_env=extra_env, start_with_file=start_with_file)
+        if result.get('load_status') == 'loaded':
+            break
+        if attempt + 1 < max(1, args.launch_retries):
+            time.sleep(0.5)
+    if result is None:
+        raise RuntimeError('PKHeX sampling did not produce a result.')
+    return result
+
+
+def sample_pkhex_launch(
+    staged_pkhex: Path,
+    target_file: Path,
+    args,
+    extra_env: dict[str, str] | None = None,
+    *,
+    start_with_file: bool = True,
+) -> dict[str, object]:
+    launch_env = os.environ.copy()
+    if extra_env:
+        launch_env.update(extra_env)
+    launch_cmd = [str(staged_pkhex)]
+    if start_with_file:
+        launch_cmd.append(str(target_file))
+    proc = subprocess.Popen(launch_cmd, cwd=staged_pkhex.parent, env=launch_env)
     try:
         window = find_main_window(proc.pid, args.wait)
+        if not start_with_file:
+            gui_harness.activate_handle(window.handle)
+            time.sleep(0.8)
+            gui_harness.drop_files(window.handle, [target_file])
+        time.sleep(0.8)
+        edit_values = collect_editor_edits(window)
+        load_status = infer_load_status(window.title, edit_values)
+        if load_status != 'loaded':
+            return {
+                'file': str(args.file),
+                'window_title': window.title,
+                'load_status': load_status,
+                'editor_edits': edit_values[:12],
+                'icon': {'width': 0, 'height': 0, 'colored_pixels': 0, 'green_pixels': 0, 'red_pixels': 0},
+                'icon_samples': [],
+                'tooltips': [],
+                'dialog': None,
+                'report': None,
+                'status': load_status,
+                'icon_status': 'unknown',
+                'text_status': 'unknown',
+            }
+
         gui_harness.activate_handle(window.handle)
         # PKHeX sometimes paints the legality sidebar a bit later than the
         # editor fields for standalone Gen 3 files, so give the window a moment
         # to settle before sampling the icon.
         time.sleep(0.8)
-        edit_values = collect_editor_edits(window)
-        load_status = infer_load_status(window.title, edit_values)
         def collect_icon_samples() -> list[dict[str, object]]:
             results = []
             for _ in range(max(1, args.retries)):
@@ -268,7 +357,7 @@ def sample_pkhex_launch(staged_pkhex: Path, target_file: Path, args) -> dict[str
             return results
 
         samples = collect_icon_samples()
-        if load_status == 'loaded' and all(sample['status'] == 'unknown' for sample in samples):
+        if all(sample['status'] == 'unknown' for sample in samples):
             gui_harness.activate_handle(window.handle)
             time.sleep(0.8)
             samples = collect_icon_samples()
@@ -314,7 +403,7 @@ def sample_pkhex_launch(staged_pkhex: Path, target_file: Path, args) -> dict[str
                 pass
 
 
-def main() -> int:
+def legacy_gui_main() -> int:
     parser = argparse.ArgumentParser(description='Launch PKHeX with a file and return a structured legality verdict.')
     parser.add_argument('--pkhex', type=Path, required=True)
     parser.add_argument('--file', type=Path, required=True)
@@ -338,17 +427,30 @@ def main() -> int:
         runtime_mode = 'in_place'
     target_file = args.file.resolve()
     cfg_path, original_cfg = prepare_pkhex_cfg(staged_pkhex)
+    bundle_tempdir = tempfile.TemporaryDirectory(prefix='pkhex_bundle_')
     try:
-        result: dict[str, object] | None = None
-        for attempt in range(max(1, args.launch_retries)):
-            result = sample_pkhex_launch(staged_pkhex, target_file, args)
-            if result.get('load_status') == 'loaded':
-                break
-            if attempt + 1 < max(1, args.launch_retries):
-                time.sleep(0.5)
-        if result is None:
-            raise RuntimeError('PKHeX sampling did not produce a result.')
+        staged_env = {
+            'DOTNET_BUNDLE_EXTRACT_BASE_DIR': str(Path(bundle_tempdir.name) / 'staged'),
+        }
+        result = launch_with_retries(staged_pkhex, target_file, args, extra_env=staged_env)
         result['runtime_mode'] = runtime_mode
+        if result.get('load_status') == 'launch_error' and runtime_mode == 'staged_copy':
+            result = launch_with_retries(staged_pkhex, target_file, args, extra_env=staged_env, start_with_file=False)
+            result['runtime_mode'] = 'staged_dropfile_fallback'
+        if result.get('load_status') == 'launch_error' and runtime_mode in {'staged_copy', 'staged_dropfile_fallback'}:
+            restore_pkhex_cfg(cfg_path, original_cfg)
+            cfg_path, original_cfg = prepare_pkhex_cfg(args.pkhex)
+            fallback_env = {
+                'DOTNET_BUNDLE_EXTRACT_BASE_DIR': str(Path(bundle_tempdir.name) / 'in_place'),
+            }
+            result = launch_with_retries(args.pkhex, target_file, args, extra_env=fallback_env)
+            result['runtime_mode'] = 'in_place_fallback'
+        if result.get('load_status') == 'launch_error' and result.get('runtime_mode') == 'in_place_fallback':
+            fallback_env = {
+                'DOTNET_BUNDLE_EXTRACT_BASE_DIR': str(Path(bundle_tempdir.name) / 'in_place'),
+            }
+            result = launch_with_retries(args.pkhex, target_file, args, extra_env=fallback_env, start_with_file=False)
+            result['runtime_mode'] = 'in_place_dropfile_fallback'
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(json.dumps(result, indent=2), encoding='utf-8')
@@ -356,11 +458,21 @@ def main() -> int:
         return 0
     finally:
         restore_pkhex_cfg(cfg_path, original_cfg)
+        try:
+            bundle_tempdir.cleanup()
+        except Exception:
+            pass
         if tempdir is not None:
             try:
                 tempdir.cleanup()
             except Exception:
                 pass
+
+
+def main() -> int:
+    print(json.dumps({'status': 'error', 'signoff_eligible': False,
+                      'error': 'GUI/icon legality checking is retired. Use pkhex_headless.py with an explicit pinned runtime and game.'}))
+    return 2
 
 
 if __name__ == '__main__':

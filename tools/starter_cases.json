@@ -120,7 +120,16 @@
       },
       "256": {
         "presses": 14,
-        "reset_wait": 2.6
+        "reset_wait": 2.6,
+        "settle_wait": 0.25,
+        "launch_wait": 6.4,
+        "launch_jitter_step_ms": 0,
+        "pre_input_wait": 0.2,
+        "unthrottled": false,
+        "extract_mode": "memory",
+        "memory_retry_timeout": 4.0,
+        "capture_retries": 1,
+        "prefer_method1_generic": true
       }
     }
   },

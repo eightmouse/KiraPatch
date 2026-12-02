@@ -28,6 +28,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 import gui_harness
 from extract_gen3_party_from_state import (
+    STARTER_SPECIES_IDS,
     decrypt_gen3_box_data,
     encode_name,
     find_valid_named_mons,
@@ -42,6 +43,8 @@ DEFAULT_PRESS_INTERVAL = 0.6
 DEFAULT_RESET_WAIT = 3.0
 DEFAULT_MEMORY_RETRY_TIMEOUT = 2.0
 DEFAULT_MEMORY_RETRY_INTERVAL = 0.1
+DEFAULT_QUICKSAVE_RETRIES = 0
+DEFAULT_QUICKSAVE_RETRY_INTERVAL = 0.25
 DEFAULT_UNTHROTTLED = True
 SRCCOPY = 0x00CC0020
 DIB_RGB_COLORS = 0
@@ -54,11 +57,7 @@ GAME_CODE_BY_CASE = {
     'sapphire': 'AXPE',
     'emerald': 'BPEE',
 }
-EXPECTED_SPECIES_BY_NICKNAME = {
-    'BULBASAUR': 1,
-    'SQUIRTLE': 7,
-    'TORCHIC': 255,
-}
+EXPECTED_SPECIES_BY_NICKNAME = STARTER_SPECIES_IDS
 METHOD1_BLOCK_ORDERS = (
     'GAEM', 'GAME', 'GEAM', 'GEMA', 'GMAE', 'GMEA',
     'AGEM', 'AGME', 'AEGM', 'AEMG', 'AMGE', 'AMEG',
@@ -563,6 +562,9 @@ def run_capture_sequence(window_handle: int, input_handle: int, keymap: dict[str
     if use_live_fast_forward:
         press_hotkey('shift', 'tab', handle=input_handle)
     try:
+        if args.pre_input_wait > 0:
+            time.sleep(args.pre_input_wait)
+
         if args.reset_before_capture:
             safe_focus(window_handle)
             if args.reset_mode == 'soft':
@@ -636,14 +638,20 @@ def run_capture_sequence(window_handle: int, input_handle: int, keymap: dict[str
         quicksave_trigger_at = time.perf_counter()
         generation_latency_s = quicksave_trigger_at - last_input_at
         if args.extract_mode != 'memory':
-            press_hotkey('shift', f'f{args.slot}')
-            wait_start = time.perf_counter()
-            deadline = wait_start + 5.0
-            while time.perf_counter() < deadline:
+            quicksave_attempts = max(1, args.quicksave_retries + 1)
+            for attempt_index in range(quicksave_attempts):
+                press_hotkey('shift', f'f{args.slot}')
+                wait_start = time.perf_counter()
+                deadline = wait_start + 5.0
+                while time.perf_counter() < deadline:
+                    if state_out.exists():
+                        quicksave_write_latency_s = time.perf_counter() - wait_start
+                        break
+                    time.sleep(0.05)
                 if state_out.exists():
-                    quicksave_write_latency_s = time.perf_counter() - wait_start
                     break
-                time.sleep(0.05)
+                if attempt_index + 1 < quicksave_attempts and args.quicksave_retry_interval > 0:
+                    time.sleep(args.quicksave_retry_interval)
     finally:
         if use_live_fast_forward:
             safe_focus(window_handle)
@@ -682,12 +690,15 @@ def main() -> int:
     parser.add_argument('--adaptive-naming-keyboard-buttons', default='', help='Comma-separated buttons to send if FireRed is already on the naming keyboard/confirm state')
     parser.add_argument('--attach-running', action='store_true', help='Attach to an already running mGBA instance instead of launching a new one')
     parser.add_argument('--mgba-pid', type=int, help='Restrict attachment to a specific mGBA process id')
+    parser.add_argument('--pre-input-wait', type=float, default=0.0, help='Extra wait after focusing the launched mGBA window before sending game input')
     parser.add_argument('--reset-before-capture', action='store_true', help='Reset before the scripted button sequence when reusing mGBA')
     parser.add_argument('--reset-mode', choices=('host', 'soft'), default='host', help='Use host Ctrl+R or in-game A+B+Start+Select for reuse resets')
     parser.add_argument('--reset-wait', type=float, default=None, help='Seconds to wait after the reset before sending game input')
     parser.add_argument('--extract-mode', choices=('auto', 'state', 'memory'), default='auto', help='Prefer savestate extraction, process-memory extraction, or automatic fallback')
     parser.add_argument('--memory-retry-timeout', type=float, default=DEFAULT_MEMORY_RETRY_TIMEOUT, help='Seconds to keep retrying process-memory extraction after input completes')
     parser.add_argument('--memory-retry-interval', type=float, default=DEFAULT_MEMORY_RETRY_INTERVAL, help='Seconds between process-memory extraction retries')
+    parser.add_argument('--quicksave-retries', type=int, default=DEFAULT_QUICKSAVE_RETRIES, help='Extra quick-save hotkey attempts before falling back to process memory')
+    parser.add_argument('--quicksave-retry-interval', type=float, default=DEFAULT_QUICKSAVE_RETRY_INTERVAL, help='Wait between extra quick-save attempts')
     parser.add_argument('--wait-for-party-match', action='store_true', help='Keep scanning until a party-slot starter appears before falling back to generic named matches')
     parser.add_argument('--unthrottled', action='store_true', default=None, help='Temporarily disable sync limits in the local mGBA config during launched runs')
     parser.add_argument('--no-unthrottled', dest='unthrottled', action='store_false')
@@ -717,6 +728,8 @@ def main() -> int:
         args.post_presses = int(odds_profile['post_presses'])
     if args.post_press_interval is None and odds_profile.get('post_press_interval') is not None:
         args.post_press_interval = float(odds_profile['post_press_interval'])
+    if args.pre_input_wait == 0.0 and odds_profile.get('pre_input_wait') is not None:
+        args.pre_input_wait = float(odds_profile['pre_input_wait'])
     if args.adaptive_naming_min_presses is None and odds_profile.get('adaptive_naming_min_presses') is not None:
         args.adaptive_naming_min_presses = int(odds_profile['adaptive_naming_min_presses'])
     if args.adaptive_naming_prompt_wait == 0.0 and odds_profile.get('adaptive_naming_prompt_wait') is not None:
@@ -731,6 +744,10 @@ def main() -> int:
         args.memory_retry_timeout = float(odds_profile['memory_retry_timeout'])
     if args.memory_retry_interval == DEFAULT_MEMORY_RETRY_INTERVAL and odds_profile.get('memory_retry_interval') is not None:
         args.memory_retry_interval = float(odds_profile['memory_retry_interval'])
+    if args.quicksave_retries == DEFAULT_QUICKSAVE_RETRIES and odds_profile.get('quicksave_retries') is not None:
+        args.quicksave_retries = int(odds_profile['quicksave_retries'])
+    if args.quicksave_retry_interval == DEFAULT_QUICKSAVE_RETRY_INTERVAL and odds_profile.get('quicksave_retry_interval') is not None:
+        args.quicksave_retry_interval = float(odds_profile['quicksave_retry_interval'])
     if not args.wait_for_party_match and odds_profile.get('wait_for_party_match') is not None:
         args.wait_for_party_match = bool(odds_profile['wait_for_party_match'])
     prefer_method1_generic = bool(odds_profile.get('prefer_method1_generic', case_cfg.get(f'{args.entry}_prefer_method1_generic', False)))

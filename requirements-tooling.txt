@@ -1,0 +1,4 @@
+# Tooling v1: Python 3.10+ on Windows x64; binary wheels only.
+# Published PyPI hash for unicorn-2.1.4-cp37-abi3-win_amd64.whl.
+unicorn==2.1.4 \
+    --hash=sha256:d7107500c64ce5c168fbff6bef9485b5db1350050036f4cea568650cf8bdbdf5
