@@ -147,7 +147,7 @@ What changed for Method 1:
 - **No freezes at any setting.** Each attempt costs a few dozen instructions instead of around a hundred thousand, so `1/64` costs about the same as the unpatched game and even `1/1` (shiny almost every time) is fine.
 - **Same timing as the game.** The search runs on a copy of the random number generator, and the rest of the Pokemon is generated at the same moment in the frame as the unpatched game would. The first gameplay test without this produced Method 4 starters that PKHeX rejected; with it they come out Method 1 and legal.
 - **Nothing overwritten.** The hook lives in the free space at the end of the ROM.
-- **Tested against the unpatched game.** Over 700,000 generated Pokemon across all five games, each checked to be byte-identical to what the unpatched game makes from a later seed, plus real gameplay saves checked with PKHeX: all legal, Method 1.
+- **Tested against the unpatched game.** Over a million generated Pokemon across all five games, each checked to be byte-identical to what the unpatched game makes from a later seed, plus real gameplay saves from FireRed, LeafGreen and Ruby checked with PKHeX: every shiny starter and wild Pokemon legal.
 
 Wild encounters work the same way, except each reroll replays the whole encounter (slot, level, nature, personality) the way the unpatched game would on a later frame. Repels still block exactly what they would block in the unpatched game.
 

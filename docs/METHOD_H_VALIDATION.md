@@ -106,6 +106,11 @@ FireRed saves checked with headless PKHeX.Core 26.3.6 and 26.10.18:
 | Patched 1/1 and 1/64 | 6 shiny | all | 1 | 2 | 3 |
 | Unpatched baseline | 5 | all | 1 | 2 | 2 |
 
+Ruby saves (patched 1/1 and 1/64), checked with PKHeX.Core 26.10.18: both
+starters (Torchic, Mudkip) shiny, legal, Method 1; 8 wild Pokemon from Route
+101 grass, all shiny and legal (3 Method 1, 5 Method 4). No unpatched Ruby
+baseline yet.
+
 Method 2 and 4 come from the VBlank `Random()` call landing between the PID
 and the IVs, which in FireRed are tens of thousands of instructions apart.
 The unpatched game shows the same mix, as expected from a hook that replays
@@ -115,7 +120,7 @@ the encounter at vanilla's point in the frame. The samples are small.
 
 - Emerald (Synchronize, Cute Charm, Static, Magnet Pull and level-boosting
   abilities add rolls).
-- Gameplay checks on Ruby and Sapphire.
+- An unpatched Ruby baseline for the Method 1/2/4 mix, and a Sapphire save.
 - Unown in the Tanoby chambers; Feebas and mass outbreaks.
 - Rock Smash and Sweet Scent go through `TryGenerateWildMon` and are covered
   by the same hook, but have no dedicated sweep.
