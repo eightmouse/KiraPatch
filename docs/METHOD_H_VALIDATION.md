@@ -78,10 +78,14 @@ ability rolls come from the game's own code, in its order. Synchronize and the
 level abilities, which only add a fixed roll, and leads without a relevant
 ability use the fast path instead.
 
-All games: the search moves the stack pointer 1016 bytes down before doing
-anything. The replay builds the nickname in a stack buffer and stores its
-trailing bytes, so the search must leave that part of the stack as vanilla
-would.
+Nickname trailing bytes: `CreateBoxMon` copies the species name from a stack
+buffer, so the bytes after the name's terminator are leftover stack contents.
+They depend on whatever ran before, in the unpatched game too, and the search
+leaves different leftovers there. The sweeps therefore compare the nickname
+only up to its terminator; every other byte must match. An earlier attempt to
+keep those bytes identical by moving the stack 1 KB down overflowed the small
+main stack into IWRAM variables and crashed an Emerald battle, so it was
+removed.
 
 Not boosted yet: Unown in the Tanoby chambers (FRLG), Feebas and mass
 outbreaks (RS, Emerald). They stay exactly vanilla.

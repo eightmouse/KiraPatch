@@ -327,6 +327,21 @@ def lcg_distance(start: int, target: int) -> int:
     return k
 
 
+def comparable(raw: bytes) -> bytes:
+    """Party bytes with the nickname's bytes after its terminator blanked.
+
+    CreateBoxMon copies the species name from a stack buffer, so the bytes after
+    the 0xFF terminator are whatever was on the stack: they depend on what ran
+    before, in the unpatched game too. Everything else must match exactly.
+    """
+    data = bytearray(raw)
+    name = data[8:18]
+    if 0xFF in name:
+        end = 8 + name.index(0xFF) + 1
+        data[end:18] = bytes(18 - end)
+    return bytes(data)
+
+
 def sweep_wild(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed: int,
                max_failures: int = 20, repel_lead_level: int = 0, table: int | None = None,
                area: int = 0, rod: int | None = None, map_num: int | None = None,
@@ -363,7 +378,8 @@ def sweep_wild(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed: i
             problems.append('hook did not commit an RNG state')
             commit = seed
         ref = vanilla.generate_wild(seed=commit, tid=tid, sid=sid, flags=flags, **repel, **where)
-        if ref.raw != mon.raw or ref.rng_after != mon.rng_after or ref.encounter != mon.encounter:
+        if (comparable(ref.raw) != comparable(mon.raw) or ref.rng_after != mon.rng_after
+                or ref.encounter != mon.encounter):
             problems.append('differs from vanilla at the committed state')
         if not mon.encounter:
             blocked += 1

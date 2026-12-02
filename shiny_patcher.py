@@ -2501,7 +2501,6 @@ def patch_data_pidloop(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[s
 # ---------------------------------------------------------------------------
 
 SPECIES_UNOWN = 0xC9
-WILD_STACK_GAP = 1016  # bytes of the caller's stack the search leaves untouched
 # Lead abilities that add Random() calls to Emerald's wild chain:
 # Static, Intimidate, Synchronize, Magnet Pull, Pressure, Keen Eye, Hustle,
 # Cute Charm, Vital Spirit.
@@ -2992,17 +2991,14 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     # Entry stubs: run the search, then the displaced prologue, then resume.
     for kind, entry, length in ((0, wild.try_generate, try_len), (1, wild.fishing, fish_len)):
         a.label(f"stub{kind}")
-        # Leave WILD_STACK_GAP bytes below the caller's stack untouched: the real
-        # replay builds the nickname in a stack buffer and copies its trailing
-        # bytes, so the search must not change what lies there.
-        a.hw(0xB0FF, 0xB0FF)                               # sub sp,#508 (twice)
+        # No extra stack: the main stack is only a few hundred bytes deep, with
+        # IWRAM variables right below it (a 1 KB gap corrupted Emerald battles).
         a.hw(0xB507)                                       # push {r0,r1,r2,lr}
         if kind == 1:
             a.hw(0x2200)                                   # movs r2,#0 (no repel check)
         a.hw(0x2300 | kind)                                # movs r3,#kind
         a.bl_label("search")
         a.hw(0xBC0F, 0x469E)                               # pop {r0-r3}; mov lr,r3
-        a.hw(0xB07F, 0xB07F)                               # add sp,#508 (twice)
         for off in range(0, length, 2):
             a.hw(read_halfword(data, entry + off))
         _displaced(data, entry, length)
