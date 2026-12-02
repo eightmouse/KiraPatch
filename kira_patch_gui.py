@@ -23,9 +23,8 @@ from webview.dom import DOMEventHandler
 
 import shiny_patcher as sp
 
-APP_VERSION = "3.0 preview"
-# The next-generation hook. Wild encounters are not covered yet (see README).
-PATCH_MODE = "pidloop"
+APP_VERSION = "3.0.0"
+PATCH_MODE = "auto"
 MAX_ROM_BYTES = 32 * 1024 * 1024
 ROM_SUFFIXES = {".gba", ".rom"}
 
@@ -95,8 +94,11 @@ def inspect_rom(path: Path) -> dict:
         item["message"] = "Only clean, unmodified ROMs can be patched."
         return item
     key, title = GAMES.get(spec.game_code, ("", spec.name))
-    item.update(title=title, game=key, supported=True,
-                meta=f"{region_of(spec)} · Rev {spec.revision}", message=path.name)
+    item.update(title=title, game=key, meta=f"{region_of(spec)} · Rev {spec.revision}")
+    if not sp.reroll_supported(spec):
+        item["message"] = "This revision isn't supported yet."
+        return item
+    item.update(supported=True, message=path.name)
     return item
 
 

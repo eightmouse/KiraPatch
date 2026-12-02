@@ -6,7 +6,6 @@
     "shiny_patcher.py",
     "tests/test_gen3_cpu.py",
     "tests/test_gen3_method1.py",
-    "tests/test_generation_guard.py",
     "tests/test_pidloop_hook.py",
     "tests/test_pkhex_bundle.py",
     "tests/test_pkhex_headless.py",

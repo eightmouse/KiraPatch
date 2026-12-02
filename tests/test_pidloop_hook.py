@@ -194,8 +194,10 @@ class PidLoopPlanTests(unittest.TestCase):
         plan = build_odds_plan(1, 'pidloop')
         self.assertEqual(plan.reroll_attempts, PIDLOOP_MAX_ATTEMPTS)
         self.assertLess(plan.effective_one_in, 1.001)
-        # The legacy canonical cap is unchanged.
-        self.assertEqual(build_odds_plan(1, 'auto').reroll_attempts, 1024)
+        # auto and the 2.x mode names all use the new engine now.
+        for mode in ('auto', 'canonical', 'reroll'):
+            p = build_odds_plan(64, mode)
+            self.assertEqual((p.applied_mode, p.reroll_attempts), ('pidloop', 129))
 
 
 if __name__ == '__main__':

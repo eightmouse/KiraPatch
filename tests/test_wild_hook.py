@@ -7,7 +7,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 
-from shiny_patcher import ThumbAsm, _entry_patch, decode_thumb_bl_target  # noqa: E402
+from shiny_patcher import (  # noqa: E402
+    ROM_SPECS, ThumbAsm, _entry_patch, build_odds_plan, decode_thumb_bl_target, patch_data,
+    reroll_supported,
+)
 from cpu_sweep import advance, lcg_distance  # noqa: E402
 
 
@@ -51,6 +54,18 @@ class LcgDistanceTests(unittest.TestCase):
             start = picker.getrandbits(32)
             steps = picker.randrange(0, 20000)
             self.assertEqual(lcg_distance(start, advance(start, steps)), steps)
+
+
+class RevisionGateTests(unittest.TestCase):
+    def test_only_verified_revisions_are_patched(self):
+        verified = {spec.name + spec.revision for spec in ROM_SPECS if reroll_supported(spec)}
+        self.assertEqual(len(verified), 5)
+        plan = build_odds_plan(64, 'auto')
+        for spec in ROM_SPECS:
+            if reroll_supported(spec):
+                continue
+            with self.assertRaisesRegex(ValueError, "isn't supported"):
+                patch_data(bytearray(0x100), spec, plan)
 
 
 if __name__ == '__main__':
