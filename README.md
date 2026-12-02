@@ -6,14 +6,14 @@
 
 # KiraPatch
 
+Higher shiny odds for Gen 3 Pokemon games, with real shinies instead of visual-only ones.
+
 > [!IMPORTANT]
-> Current status: I am in the last stretch of Method 1 starter closure for the next release. Local testing is in a much better place now, and the current focus is locking the final starter path down cleanly before moving on.
+> **Current status:** the public `2.0.0` build works, but it still has rough edges depending on the game and encounter type: possible lag, freezes at aggressive odds, and shinies that are not always as clean as I want.
 >
-> FireRed was the stubborn one for a while, but it is finally landing legal shiny starters again on the current local path, including the hardest current starter target. The remaining work is less about "can it happen?" and more about making sure the final path is clean and reliable enough to ship.
+> For `2.0.0`, stick to `1/128` or `1/256`. Anything at `1/32` or below can freeze.
 >
-> The current public `2.0.0` build can still have rough edges depending on the game and encounter type. That can mean lag, freezes, or shinies that are not as clean or reliable as I want them to be yet.
->
-> Right now I am focused on finishing the starter work at `1/64`, `1/128`, and `1/256` in a way I can fully stand behind before I move on to gifts, statics, wild encounters, and the rest. `1/32` or lower is still experimental for now.
+> I am now reworking how the patch hooks into the game so it is simpler, covers every encounter type the same way, and does not freeze at low odds. See [What's Next](#whats-next).
 
 ## Disclaimer
 KiraPatch is for educational and archival use.
@@ -32,74 +32,65 @@ Supported games:
 
 Supported clean USA/EU revisions are detected by CRC32 before patching. If the ROM is not a known clean match, patching is refused.
 
-## Who Is It For And Why?
-KiraPatch is for players who want higher shiny odds across normal gameplay without turning shinies into fake visual-only results.
-
-It is meant for people who want things like:
+## Who Is It For?
+Players who want higher shiny odds across normal gameplay without fake, visual-only shinies. Things like:
 - shiny starters
+- shiny gifts, statics and legendaries
 - shiny wild encounters
-- shiny static or gift encounters
 - no Bad Eggs from broken writes
 - no PKHeX legality errors caused by a visual-only threshold hack
 
 ## How Does It Work?
-The recommended modes are `auto`, `canonical`, and `reroll`.
+A lot of shiny patches just change the shiny check threshold. That makes Pokemon *look* shiny, but the Pokemon data does not match what the game could really produce, so save editors like PKHeX flag them.
 
-In those modes, KiraPatch does not just change the shiny check threshold. Instead, it patches the Pokemon generation flow so the game keeps rerolling until it gets a real Gen 3 shiny result, then lets the game store that Pokemon through its normal path.
+KiraPatch does something different. When the game generates a Pokemon, KiraPatch lets it roll again, using the game's own random number generator, a set number of times. If one of those rolls is shiny, that is the Pokemon you get. If none are, you get a normal Pokemon. The number of rolls is what sets your odds.
 
-That means:
-- it patches real shiny generation, not just visuals
-- it keeps the normal `SetMonData` write path to avoid checksum corruption and Bad Eggs
-- it validates the ROM before writing anything
-- it always writes a new output ROM and does not overwrite the input ROM
+Each roll is a normal roll the game could have made on its own. The Pokemon is then stored through the game's normal write path, so checksums stay valid and there are no Bad Eggs.
 
-Important note about high rates:
-- `1/64` is the current hardening target for the next stricter release
-- `1/128` or `1/256` are the safer public choices while hardening continues
-- `1/32` and lower are currently experimental and may freeze or fail legality checks
+Gen 3 has two main ways of generating Pokemon, and they matter for legality:
+- **Method 1**: starters, gifts, statics and legendaries.
+- **Method H**: wild encounters. The game picks a nature first, then rolls personality values until one matches.
 
-Legacy modes:
-- `native` and `legacy` are the older threshold-style patch modes
-- they are not the recommended choice if legality matters
+Modes:
+- `auto`, `canonical`, `reroll`: the reroll method above. Use these.
+- `native`, `legacy`: older threshold-style patches. Not recommended if legality matters.
 
-## Are The Shinies Visual Or Not?
-No. In `auto` or `canonical`, the shinies are real shinies, not visual-only shinies.
-
-If the game shows the Pokemon as shiny, save editors like PKHeX should also see it as shiny.
+## Are They Real Shinies?
+Yes. In `auto`, `canonical` or `reroll`, if the game shows a Pokemon as shiny, PKHeX and other save editors see it as shiny too.
 
 ## Are They Legal?
-Under current standard PKHeX checks on supported vanilla ROMs, that is the point of canonical mode.
+That is the whole point of the reroll modes, but here is where `2.0.0` honestly stands:
 
-In `auto`, `canonical`, or `reroll`, KiraPatch aims to keep the generated Pokemon PKHeX-clean under current desktop checks by using canonical rerolls instead of a fake visual threshold patch. Current local hardening work has the `1/64` starter base path clean across all 5 supported games on a real `.sav` + reset-based runner; shiny-hit validation at `1/64` is still being finished before the next release. Wild, static, gift, and egg paths are being tightened separately.
+| Encounter type | Status in `2.0.0` |
+|---|---|
+| Starters (Method 1) | Most tested. Clean in local PKHeX checks at `1/128` and `1/256`. |
+| Gifts, statics, legendaries (Method 1) | Patched, less tested. |
+| Wild encounters (Method H) | Patched, less tested. |
+| Eggs | Not covered yet. |
 
-That is not the same thing as proving the Pokemon are indistinguishable from untouched vanilla RNG history under deep trace analysis. KiraPatch is designed to avoid visual-only fake shinies and broken writes, while keeping results clean under current standard legality checks.
+These are results under current PKHeX checks, not a guarantee against every future check. The next version is built to close that gap. See [What's Next](#whats-next).
 
-If legality matters, use:
-- `auto`
-- `canonical`
-- `reroll`
+## Which Odds Should I Pick?
+For `2.0.0`:
 
-Do not use:
-- `native`
-- `legacy`
+| Odds | Status |
+|---|---|
+| `1/128`, `1/256` and rarer | Recommended |
+| `1/64` | Works, still being hardened |
+| `1/32` and lower | Experimental, can freeze |
 
-## How Do I Patch The .rom?
+Base Gen 3 odds are `1/8192`. KiraPatch can only make shinies more common, not rarer.
+
+## How Do I Patch The ROM?
 ### Standalone Windows EXE
 Download `KiraPatch.exe` from the Releases section on the right.
 
-The EXE is now the main user-facing launcher. It opens a compact GUI where you can:
-- add one or more `.gba` or `.rom` files with the file picker
-- patch in `auto` mode
-- choose the shiny odds you want
+It opens a small window where you can:
+- add one or more `.gba` or `.rom` files
+- pick your odds
+- patch (always in `auto` mode)
 
-Recommended settings:
-- `odds=128` or `odds=256` for the current public build
-- `odds=64` as the current hardening target for the next stricter release
-- `odds=32` and lower only if you are explicitly testing experimental aggressive rates
-
-Output naming from the EXE:
-- `<input_stem>.shiny_1inN.gba`
-- if that already exists, KiraPatch adds a version suffix automatically
+Output files are named `<input_stem>.shiny_1inN.gba`. If that file already exists, a version suffix is added. Your original ROM is never overwritten.
 
 ### CLI
 ```bash
@@ -111,14 +102,14 @@ python shiny_patcher.py "Pokemon Emerald.gba" --odds 256 --mode auto
 python shiny_patcher.py --guided
 ```
 
-If no ROM path is provided, guided mode starts automatically:
+Running it with no ROM path also starts guided mode:
 ```bash
 python shiny_patcher.py
 ```
 
-### Main arguments
+### Arguments
 - `input_rom`: source `.gba` ROM path
-- `--odds N`: desired shiny rate as `1 in N`
+- `--odds N`: shiny rate as `1 in N`
 - `--mode {auto,canonical,reroll,native,legacy}`
 - `--output PATH`: optional output ROM path
 - `--overwrite-output`: allow replacing an existing output file
@@ -138,11 +129,20 @@ python shiny_patcher.py
 - `0xDAFFECEC` - Pokemon LeafGreen Version (USA, Europe) Rev 1
 - `0x1F1C08FB` - Pokemon Emerald Version (USA, Europe) Rev 0
 
-## End
-KiraPatch is built around one goal: higher shiny odds in Gen 3 without fake shinies, checksum corruption, or PKHeX legality problems.
+## What's Next
+The next version is a rework of how KiraPatch hooks into the game. The goal is shinies that **can't be distinguished from vanilla**: every Pokemon the patch produces is one an unpatched game could have produced on its own, just on a later roll.
 
-Start with `auto` mode on a clean ROM. For the current public build, `1/128` or `1/256` are the safer choices while `1/64` is being finished for the next stricter release.
+Planned changes:
+- **One hook per encounter family** instead of a separate hook for each caller. Method 1 (starters, gifts, statics, legendaries) gets one hook, wild encounters (Method H) get another.
+- **Wild encounters reroll the full encounter**, not just the personality value, so the whole sequence looks exactly like vanilla.
+- **No freezes at any setting.** Every reroll loop has a hard limit and falls back to a normal Pokemon. Low odds only cost a short pause, which will be measured and published per encounter type.
+- **Much lower odds.** Method 1 could go close to guaranteed shinies. Wild encounters should reach `1/4` or `1/2`.
+- **Proper verification.** Every hook is tested directly against the unpatched game across hundreds of thousands of RNG seeds, with a small set of real gameplay runs on top.
+
+Eggs come after that.
+
+## Development
+Validation tooling (headless PKHeX checks, save extraction, emulator replay) is documented in [Tooling v1](docs/TOOLING_BASELINE.md) and [Method 1 validation](docs/METHOD1_VALIDATION.md). These are development tools only and are not part of the patcher.
 
 ## License
 Distributed under the MIT License. See `LICENSE` for more information.
-
