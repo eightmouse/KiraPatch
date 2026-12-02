@@ -149,7 +149,9 @@ What changed for Method 1:
 - **Nothing overwritten.** The hook lives in the free space at the end of the ROM.
 - **Tested against the unpatched game.** Over 700,000 generated Pokemon across all five games, each checked to be byte-identical to what the unpatched game makes from a later seed, plus real gameplay saves checked with PKHeX: all legal, Method 1.
 
-Details and numbers: [Method 1 validation](docs/METHOD1_VALIDATION.md).
+Wild encounters work the same way, except each reroll replays the whole encounter (slot, level, nature, personality) the way the unpatched game would on a later frame. Repels still block exactly what they would block in the unpatched game.
+
+Details and numbers: [Method 1 validation](docs/METHOD1_VALIDATION.md) and [wild encounter validation](docs/METHOD_H_VALIDATION.md).
 
 ## Development
 Validation tooling is development-only and not part of the patcher:
