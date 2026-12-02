@@ -13,7 +13,7 @@ Higher shiny odds for Gen 3 Pokemon games, with real shinies instead of visual-o
 >
 > For `2.0.0`, stick to `1/128` or `1/256`. Anything at `1/32` or below can freeze.
 >
-> The next version is well underway. Starters, gifts, statics and legendaries are done for all five games, with odds all the way down to `1/1` and no freezes. Wild encounters are done for all five games. See [Next Version Progress](#next-version-progress).
+> The next version is close. Starters, gifts, statics, legendaries and wild encounters are done for all five games, with odds all the way down to `1/1` and no freezes, and every shiny checked so far is legal in PKHeX. What's left is release prep. See [Next Version Progress](#next-version-progress).
 
 ## Disclaimer
 KiraPatch is for educational and archival use.
@@ -53,7 +53,7 @@ Gen 3 has two main ways of generating Pokemon, and they matter for legality:
 
 Modes:
 - `auto`, `canonical`, `reroll`: the reroll method above, as shipped in `2.0.0`. Use these for now.
-- `pidloop`: the next-version hook. Experimental: it covers starters, gifts, statics and legendaries, but leaves wild encounters at normal odds until Method H is done.
+- `pidloop`: the next-version hook. Covers starters, gifts, statics, legendaries and wild encounters in all five games. It becomes the default in the next release.
 - `native`, `legacy`: older threshold-style patches. Not recommended if legality matters.
 
 ## Are They Real Shinies?
@@ -138,27 +138,34 @@ The next version reworks how KiraPatch hooks into the game. The goal is shinies 
 | | Status |
 |---|---|
 | Starters, gifts, statics, legendaries (Method 1) | Done for all five games |
-| Wild encounters (Method H) | Done for all five games (Emerald: CPU-verified, gameplay check pending) |
-| Eggs | After that |
+| Wild encounters (Method H) | Done for all five games |
+| Gameplay checks | FireRed, LeafGreen, Ruby and Emerald saves: every shiny legal in PKHeX |
 | New patcher window | Done |
+| Eggs | After the release |
+| Stays at normal odds for now | Unown (FireRed/LeafGreen), Feebas and mass outbreaks (Ruby/Sapphire/Emerald) |
 
 What changed for Method 1:
 - **One hook for everything Method 1.** Instead of a separate hook for each caller, a single hook inside the function every Pokemon goes through.
 - **No freezes at any setting.** Each attempt costs a few dozen instructions instead of around a hundred thousand, so `1/64` costs about the same as the unpatched game and even `1/1` (shiny almost every time) is fine.
 - **Same timing as the game.** The search runs on a copy of the random number generator, and the rest of the Pokemon is generated at the same moment in the frame as the unpatched game would. The first gameplay test without this produced Method 4 starters that PKHeX rejected; with it they come out Method 1 and legal.
 - **Nothing overwritten.** The hook lives in the free space at the end of the ROM.
-- **Tested against the unpatched game.** Over a million generated Pokemon across all five games, each checked to be byte-identical to what the unpatched game makes from a later seed, plus real gameplay saves from FireRed, LeafGreen and Ruby checked with PKHeX: every shiny starter and wild Pokemon legal.
+- **Tested against the unpatched game.** Over a million generated Pokemon across all five games, each checked to be identical to what the unpatched game makes from a later seed, plus real gameplay saves from FireRed, LeafGreen, Ruby and Emerald checked with PKHeX: every shiny starter and wild Pokemon legal.
 
-Wild encounters work the same way, except each reroll replays the whole encounter (slot, level, nature, personality) the way the unpatched game would on a later frame. Repels still block exactly what they would block in the unpatched game.
+Wild encounters work the same way, except each reroll replays the whole encounter (slot, level, nature, personality) the way the unpatched game would on a later frame:
+- **Repels** still block exactly what they would block in the unpatched game.
+- **Emerald lead abilities** (Synchronize, Cute Charm, Static, Magnet Pull, Keen Eye, Intimidate, Hustle, Vital Spirit, Pressure) work as normal: the hook runs the game's own code for them.
+- **Same mix of PID types as the unpatched game.** Unpatched saves from FireRed, Sapphire and Emerald show the same Method 1/2/4 spread as patched ones.
+
+Cost: at `1/64` a wild encounter takes a few extra frames during the battle transition. In Emerald, a Cute Charm, Static, Magnet Pull, Keen Eye or Intimidate lead takes about a quarter of a second at `1/64` and noticeably longer at very low odds.
 
 Details and numbers: [Method 1 validation](docs/METHOD1_VALIDATION.md) and [wild encounter validation](docs/METHOD_H_VALIDATION.md).
 
 ## Development
 Validation tooling is development-only and not part of the patcher:
 - `tools/gen3_cpu.py` and `tools/cpu_sweep.py` run the game's own Pokemon generation code on a CPU emulator across many RNG seeds and compare patched results with vanilla.
-- `tools/extract_gen3_party_from_save.py` and `tools/pkhex_headless.py` read the party from a real save and check it with PKHeX.Core.
+- `tools/extract_gen3_party_from_save.py`, `tools/extract_gen3_boxes_from_save.py` and `tools/pkhex_headless.py` read the party and PC boxes from a real save and check them with PKHeX.Core.
 
-See [Method 1 validation](docs/METHOD1_VALIDATION.md) and [Tooling v1](docs/TOOLING_BASELINE.md). To run or build the new window: `python -m pip install -r requirements-gui.txt`, then `python kira_patch_gui.py` or `build_standalone.bat`.
+See [Method 1 validation](docs/METHOD1_VALIDATION.md), [wild encounter validation](docs/METHOD_H_VALIDATION.md) and [Tooling v1](docs/TOOLING_BASELINE.md). To run or build the new window: `python -m pip install -r requirements-gui.txt`, then `python kira_patch_gui.py` or `build_standalone.bat`.
 
 ## License
 Distributed under the MIT License. See `LICENSE` for more information.

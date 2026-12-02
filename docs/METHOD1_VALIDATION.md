@@ -104,6 +104,8 @@ so the hardest timing case), saved in game, extracted with
 | First version (real `Random()` per attempt) | FireRed, LeafGreen | 2 | no (Method 4) | invalid |
 | Current | FireRed | 5 distinct | yes | all legal |
 | Current | LeafGreen | 1 | yes | legal |
+| Current | Ruby | 2 (Torchic, Mudkip) | yes | all legal |
+| Current | Emerald | 3 (Mudkip, Treecko, Torchic) | yes | all legal |
 
 The first version called the real `Random()` for every attempt. Long searches
 pushed IV generation to a random point in the frame and a VBlank landed between
@@ -112,7 +114,8 @@ search-and-phase design above is the fix.
 
 ## Still open
 
-- Gameplay checks on Ruby, Sapphire and Emerald (CPU sweeps pass).
+- Gameplay checks on Sapphire (its code is identical to Ruby's apart from
+  relocations; see the wild encounter document).
 - An in-game gift and a legendary. They use the same `CreateMon` path as
   starters, so no difference is expected.
 - Other ROM revisions (FireRed rev 1, LeafGreen rev 0, Ruby/Sapphire rev 0 and

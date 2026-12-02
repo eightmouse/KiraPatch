@@ -156,6 +156,22 @@ Sapphire save (Route 101 grass, party and PC box) gives 19 wild Pokemon:
 10 Method 1, 1 Method 2, 8 Method 4. The patched mix is in line with vanilla
 for Ruby/Sapphire too.
 
+Emerald saves, checked with PKHeX.Core 26.10.18:
+
+| Save | Lead | Wild Pokemon | Legal | Method 1 | Method 2 |
+|---|---|---|---|---|---|
+| Patched 1/1 | Synchronize Abra (Hardy) | 9, all shiny, 5 Hardy | all | 0 | 9 |
+| Patched 1/64 | Keen Eye Wingull, then Cute Charm Skitty | 15, 2 shiny | all | 3 | 12 |
+| Unpatched | starter | 12 | all | 0 | 12 |
+
+Both patched starters (Treecko, Torchic) are shiny, legal and Method 1. The
+Synchronize lead's nature shows up in about half the catches, as expected,
+and the exact path (Keen Eye, Cute Charm) ran through many battles without
+problems. Vanilla Emerald wild Pokemon are almost all Method 2, and the
+patched ones match. Box Pokemon are exported without their party fields, so
+the headless checker reports them as structurally incomplete; PKHeX's own
+checks found nothing wrong with any of them.
+
 These results also stand for Sapphire. Every function the hooks touch or
 call (`CreateMon` through `CreateMonWithNature`, `Random`, the
 `wild_encounter.c` functions, `VarGet`) has the same instructions in Ruby and
@@ -171,7 +187,6 @@ the encounter at vanilla's point in the frame. The samples are small.
 
 ## Still open
 
-- Emerald gameplay checks.
 - Unown in the Tanoby chambers; Feebas and mass outbreaks.
 - Rock Smash and Sweet Scent go through `TryGenerateWildMon` and are covered
   by the same hook, but have no dedicated sweep.
