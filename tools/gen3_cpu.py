@@ -81,6 +81,11 @@ class GameSymbols:
     player_party: int | None = None       # gPlayerParty (repel checks read the lead)
     repel_var_offset: int = 0x1040        # VAR_REPEL_STEP_COUNT in save block 1 (FRLG)
     repel_var_address: int | None = None  # absolute address where save block 1 is static (RS)
+    # Mass outbreaks (RS/E): SetUpMassOutbreakEncounter and where save block 1 keeps
+    # outbreakPokemonSpecies (level at +4, moves at +8).
+    outbreak_fn: int | None = None
+    outbreak_species_offset: int | None = None
+    save_block1_static: int | None = None
 
 
 # Derived from the ROM bytes and cross-checked against the pret decomp layout:
@@ -133,6 +138,9 @@ SYMBOLS: dict[int, GameSymbols] = {
         player_party=0x03004360,
         repel_var_address=0x02026AB6,  # gSaveBlock1.vars[VAR_REPEL_STEP_COUNT - 0x4000]
         sample_land_info=0x0839C528,  # Route 101
+        outbreak_fn=0x08084F70,
+        outbreak_species_offset=0x2AFC,
+        save_block1_static=0x02025734,
     ),
     0x9CC4410E: GameSymbols(
         name='sapphire_rev2',
@@ -149,6 +157,9 @@ SYMBOLS: dict[int, GameSymbols] = {
         player_party=0x03004360,
         repel_var_address=0x02026AB6,  # gSaveBlock1.vars[VAR_REPEL_STEP_COUNT - 0x4000]
         sample_land_info=0x0839C370,  # Route 101
+        outbreak_fn=0x08084F70,
+        outbreak_species_offset=0x2AFC,
+        save_block1_static=0x02025734,
     ),
     0x1F1C08FB: GameSymbols(
         name='emerald',
@@ -165,6 +176,8 @@ SYMBOLS: dict[int, GameSymbols] = {
         player_party=0x020244EC,
         repel_var_offset=0x13DE,  # vars[VAR_REPEL_STEP_COUNT - 0x4000] in save block 1
         sample_land_info=0x08550814,  # Route 101
+        outbreak_fn=0x080B505C,
+        outbreak_species_offset=0x2B90,
     ),
 }
 
@@ -362,7 +375,8 @@ class Gen3Cpu:
                       count_instructions: bool = False, repel_steps: int = 0,
                       lead_level: int = 0, map_num: int | None = None,
                       ram_writes: tuple[tuple[int, bytes], ...] = (),
-                      lead: tuple[int, int, int] | None = None) -> GeneratedMon:
+                      lead: tuple[int, int, int] | None = None,
+                      outbreak: tuple | None = None) -> GeneratedMon:
         """TryGenerateWildMon(info, area, flags), or GenerateFishingEncounter(info, rod).
 
         The result is gEnemyParty[0]. `commit_state` on the returned object is
@@ -385,6 +399,13 @@ class Gen3Cpu:
                                             1, personality, OT_ID_PLAYER_ID, 0])
         for address, value in ram_writes:  # e.g. game flags such as the Safari Zone flag
             self.write(address, value)
+        if outbreak is not None:  # (species, level[, moves]) of an active mass outbreak
+            sb1 = self.sym.save_block1_static or SAVEBLOCK1_BUFFER
+            base = sb1 + self.sym.outbreak_species_offset
+            self.write(base, struct.pack('<H', outbreak[0]))
+            self.write(base + 4, bytes([outbreak[1]]))
+            moves = tuple(outbreak[2]) if len(outbreak) > 2 else (33, 45)  # default Tackle, Growl
+            self.write(base + 8, struct.pack('<4H', *(moves + (0,) * (4 - len(moves)))))
         if map_num is not None:  # gSaveBlock1Ptr->location.mapNum (Unown chambers use it)
             self.write(SAVEBLOCK1_BUFFER + 5, bytes([map_num]))
         if repel_steps and lead is None:
@@ -410,7 +431,10 @@ class Gen3Cpu:
         hook = self.uc.hook_add(UC_HOOK_MEM_WRITE, on_write, begin=self.sym.rng_value,
                                 end=self.sym.rng_value + 3)
         try:
-            if fishing_rod is None:
+            if outbreak is not None:
+                n = self.call(self.sym.outbreak_fn, [flags],
+                              count_instructions=count_instructions, max_instructions=400_000_000)
+            elif fishing_rod is None:
                 n = self.call(self.sym.try_generate_wild, [info, area, flags],
                               count_instructions=count_instructions, max_instructions=400_000_000)
             else:

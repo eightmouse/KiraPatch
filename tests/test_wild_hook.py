@@ -8,8 +8,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 
 from shiny_patcher import (  # noqa: E402
-    ROM_SPECS, ThumbAsm, _entry_patch, build_odds_plan, decode_thumb_bl_target, patch_data,
-    reroll_supported,
+    ROM_SPECS, ThumbAsm, _entry_patch, _outbreak_level_code, build_odds_plan, decode_thumb_bl_target,
+    encode_thumb_bl, patch_data, reroll_supported,
 )
 from cpu_sweep import advance, lcg_distance  # noqa: E402
 
@@ -45,6 +45,31 @@ class ThumbAsmTests(unittest.TestCase):
         code = bytearray(0x1000) + bytearray(a.finish())
         self.assertEqual(decode_thumb_bl_target(code, 0x1002), 0x100A)
         self.assertEqual(decode_thumb_bl_target(code, 0x1006), 0x1000)
+
+
+class OutbreakLevelCodeTests(unittest.TestCase):
+    def test_copies_the_level_load_before_the_repel_check(self):
+        # Ruby's SetUpMassOutbreakEncounter: flag test, then
+        # r0 = gSaveBlock1.outbreakPokemonLevel; bl IsWildLevelAllowedByRepel
+        data = bytearray(0x200)
+        start, repel = 0x100, 0x180
+        code = [0xB530, 0x0600, 0x0E00, 0x2801, 0xD10E, 0x4806, 0x21AC, 0x0189, 0x1840, 0x7800]
+        for i, hw in enumerate(code):
+            struct.pack_into('<H', data, start + 2 * i, hw)
+        bl_at = start + 2 * len(code)
+        data[bl_at:bl_at + 4] = encode_thumb_bl(bl_at, repel)
+        struct.pack_into('<I', data, ((start + 10 + 4) & ~3) + 0x18, 0x02025734)
+        self.assertEqual(_outbreak_level_code(data, start, repel), [
+            ('lit', 0, 0x02025734), ('hw', 0x21AC), ('hw', 0x0189), ('hw', 0x1840), ('hw', 0x7800)])
+
+    def test_refuses_position_dependent_code(self):
+        data = bytearray(0x200)
+        code = [0xB530, 0xD100, 0xE000]                      # an unconditional branch in the way
+        for i, hw in enumerate(code):
+            struct.pack_into('<H', data, 0x100 + 2 * i, hw)
+        data[0x106:0x10A] = encode_thumb_bl(0x106, 0x180)
+        with self.assertRaises(ValueError):
+            _outbreak_level_code(data, 0x100, 0x180)
 
 
 class LcgDistanceTests(unittest.TestCase):

@@ -1027,6 +1027,7 @@ class WildSites:
     nature_fn: int | None = None  # PickWildMonNature (RS: Safari Zone adds rolls)
     unown_branch: bool = True     # GenerateWildMon special-cases Unown (FRLG)
     clone: "EmeraldClone | None" = None  # Emerald: dry-run a relocated copy of the game's code
+    outbreak: int | None = None    # SetUpMassOutbreakEncounter (RS/E)
 
 
 def _bl_targets(data: bytearray, start: int, end: int) -> list[tuple[int, int]]:
@@ -1127,8 +1128,9 @@ def find_wild_sites(data: bytearray, spec: RomSpec, random_target: int) -> WildS
     if len(fishing) != 1:
         raise ValueError("wild: could not identify the fishing generation function.")
     fishing_start, (fish_index, _) = fishing[0]
+    outbreak = _outbreak_site(data, entries, repel) if nature_fn is not None else None
     return WildSites(try_generate, fishing_start, generate, land, water, fish_index, level, repel,
-                     random_target, umod, enemy_party, nature_fn, unown_branch)
+                     random_target, umod, enemy_party, nature_fn, unown_branch, None, outbreak)
 
 
 # ---------------------------------------------------------------------------
@@ -1216,8 +1218,12 @@ def find_wild_sites_emerald(data: bytearray, spec: RomSpec, random_target: int) 
     if len(fish) != 1:
         raise ValueError("wild: could not identify Emerald GenerateFishingWildMon.")
     fishing = fish[0][0]
+    repel_fn = try_targets[try_targets.index(level) + 1]
+    outbreak = _outbreak_site(data, entries, repel_fn)
     later = sorted(st for st, _ in entries if st > fishing)
     end = later[0] if later else fishing + 0x40
+    if outbreak is not None and outbreak == end:
+        end = _function_end(data, outbreak)  # the outbreak setup follows directly: copy it too
     if not create_wild < try_generate < fishing < end or end - create_wild > 0x400:
         raise ValueError("wild: Emerald wild functions are not contiguous.")
     # Lead checks used by CreateWildMon's Cute Charm test:
@@ -1240,8 +1246,10 @@ def find_wild_sites_emerald(data: bytearray, spec: RomSpec, random_target: int) 
     repel = try_targets[try_targets.index(level) + 1]
     clone = EmeraldClone(create_wild, end, with_nature, with_gender, gender_fn,
                          get_mon_data, get_mon_ability, player_party, safari[0])
+    if outbreak is not None and not clone.start <= outbreak < clone.end:
+        outbreak = None
     return WildSites(try_generate, fishing, create_wild, 0, water, 0, level, repel,
-                     random_target, None, enemy_party, None, False, clone)
+                     random_target, None, enemy_party, None, False, clone, outbreak)
 
 
 def _clone_external_targets(data: bytearray, clone: EmeraldClone) -> list[int]:
@@ -1334,6 +1342,12 @@ def _emit_clone_eval(a: "ThumbAsm", data: bytearray, wild: WildSites, pid: PidLo
     a.bl(try_clone)
     a.b("gotc")
     a.label("fishc")
+    if wild.outbreak is not None:
+        a.hw(0x2A02); a.b_cond(COND_NE, "fishc2")          # kind 2: outbreak
+        a.hw(0x68B8)                                       # r0 = flags
+        a.bl(clone_base + (wild.outbreak - clone.start))
+        a.b("gotc")
+        a.label("fishc2")
     a.bl(fish_clone)
     a.hw(0x2001)                                           # fishing always creates a Pokemon
     a.label("gotc")
@@ -1374,11 +1388,12 @@ def _emit_clone_eval(a: "ThumbAsm", data: bytearray, wild: WildSites, pid: PidLo
     a.hw(0x6808)
     a.ldr_lit(2, "mul", LCG_MULTIPLIER)
     a.ldr_lit(3, "inc", LCG_INCREMENT)
+    a.hw(0x6939, 0x2902); a.b_cond(COND_EQ, "ef_no_level") # outbreak: no slot/level rolls
     a.hw(0x4350, 0x18C0, 0x4350, 0x18C0)                   # slot, level
     a.hw(0x69F9, 0x2902); a.b_cond(COND_NE, "ef_no_level") # path 2?
     a.hw(0x4350, 0x18C0)                                   # Hustle/Vital Spirit/Pressure roll
     a.label("ef_no_level")
-    a.hw(0x2903); a.b_cond(COND_NE, "ef_nature")           # path 3?
+    a.hw(0x69F9, 0x2903); a.b_cond(COND_NE, "ef_nature")   # path 3?
     a.hw(0x4350, 0x18C0, 0x0C01, 0x07C9)                   # Synchronize roll: Random() % 2
     a.b_cond(COND_NE, "ef_nature")                         # odd: normal nature roll
     a.hw(0x6A3E)                                           # r6 = lead nature
@@ -1452,6 +1467,55 @@ def _emit_clone_eval(a: "ThumbAsm", data: bytearray, wild: WildSites, pid: PidLo
         a.hw(0x4684, 0xBC01, 0x4760)                       # mov ip,r0; pop {r0}; bx ip
 
 
+def _function_end(data: bytearray, start: int, limit: int = 0x200) -> int:
+    """Start of the next function: the first `push {..., lr}` after `start` that is
+    not inside a literal pool the code before it loads from."""
+    literals: set[int] = set()
+    for off in range(start + 2, start + limit, 2):
+        hw = read_halfword(data, off - 2)
+        if (hw & 0xF800) == 0x4800 and off - 2 not in literals:
+            lit = ((off - 2 + 4) & ~3) + ((hw & 0xFF) << 2)
+            literals.update((lit, lit + 2))
+        if off not in literals and (read_halfword(data, off) & 0xFF00) == 0xB500:
+            return off
+    raise ValueError(f"wild: no function after 0x{start:06X}")
+
+
+def _outbreak_site(data: bytearray, entries: list[tuple[int, list[int]]], repel: int) -> int | None:
+    """SetUpMassOutbreakEncounter: the CreateWildMon caller whose only call before it is the repel check."""
+    found = [st for st, t in entries if t == [repel]]
+    return found[0] if len(found) == 1 else None
+
+
+def _outbreak_level_code(data: bytearray, outbreak: int, repel: int) -> list[tuple]:
+    """The instructions SetUpMassOutbreakEncounter runs to load the outbreak level
+    into r0 for its repel check: everything after its flag test up to the
+    `bl IsWildLevelAllowedByRepel`. PC-relative loads become ("lit", rd, value);
+    the rest must be plain register/memory ops and are copied as ("hw", value)."""
+    for off in range(outbreak, outbreak + 0x40, 2):
+        hw = read_halfword(data, off)
+        if (hw & 0xF800) == 0xF000 and decode_thumb_bl_target(data, off) == repel:
+            break
+    else:
+        raise ValueError(f"wild: no repel call in the outbreak setup at 0x{outbreak:06X}")
+    start = off
+    while start > outbreak and (read_halfword(data, start - 2) & 0xF000) != 0xD000:
+        start -= 2
+    if start == outbreak:
+        raise ValueError("wild: no flag test before the outbreak repel check")
+    ops: list[tuple] = []
+    for pc in range(start, off, 2):
+        hw = read_halfword(data, pc)
+        if (hw & 0xF800) == 0x4800:
+            lit = ((pc + 4) & ~3) + ((hw & 0xFF) << 2)
+            ops.append(("lit", (hw >> 8) & 7, int.from_bytes(data[lit:lit + 4], "little")))
+        elif (hw & 0xE000) in (0x0000, 0x2000, 0x6000) or (hw & 0xFC00) == 0x4000 or (hw & 0xF000) == 0x7000:
+            ops.append(("hw", hw))                     # shifts/adds, movs/adds imm, ALU, ldr/ldrb imm
+        else:
+            raise ValueError(f"wild: unexpected outbreak level code at 0x{pc:06X}")
+    return ops
+
+
 def _displaced(data: bytearray, start: int, length: int) -> bytes:
     """Prologue bytes moved into the hook; must not depend on their address."""
     for off in range(start, start + length, 2):
@@ -1479,6 +1543,9 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     clone = wild.clone
     try_len = len(_entry_patch(wild.try_generate, 0))
     fish_len = len(_entry_patch(wild.fishing, 0))
+    stub_kinds = [(0, wild.try_generate, try_len), (1, wild.fishing, fish_len)]
+    if wild.outbreak is not None:
+        stub_kinds.append((2, wild.outbreak, len(_entry_patch(wild.outbreak, 0))))
     a = ThumbAsm(cave)
     fn = lambda off: (ROM_EXEC_BASE + off) | 1
 
@@ -1490,13 +1557,15 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.hw(0x4718, 0x46C0)                                   # bx r3; nop
 
     # Entry stubs: run the search, then the displaced prologue, then resume.
-    for kind, entry, length in ((0, wild.try_generate, try_len), (1, wild.fishing, fish_len)):
+    for kind, entry, length in stub_kinds:
         a.label(f"stub{kind}")
         # No extra stack: the main stack is only a few hundred bytes deep, with
         # IWRAM variables right below it (a 1 KB gap corrupted Emerald battles).
         a.hw(0xB507)                                       # push {r0,r1,r2,lr}
         if kind == 1:
             a.hw(0x2200)                                   # movs r2,#0 (no repel check)
+        if kind == 2:
+            a.hw(0x1C02, 0x2000, 0x2100)                   # r2 = flags (arg 0); r0 = r1 = 0
         a.hw(0x2300 | kind)                                # movs r3,#kind
         a.bl_label("search")
         a.hw(0xBC0F, 0x469E)                               # pop {r0-r3}; mov lr,r3
@@ -1512,6 +1581,29 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.label("search")
     a.hw(0xB5F0, 0xB08A)                                   # push {r4-r7,lr}; sub sp,#40
     a.hw(0x9000, 0x9101, 0x9202, 0x9304)                   # str r0-r3 -> [sp,#0/4/8/16]
+    if wild.outbreak is not None:
+        # Outbreak: no slot or level rolls, fixed level. If an active repel blocks
+        # that level, no attempt can change it, so keep vanilla's own result
+        # ([28] = 4); otherwise only the nature onward is searched.
+        a.hw(0x9804, 0x2802); a.b_cond(COND_NE, "not_outbreak")
+        a.hw(0x2500)                                       # movs r5,#0
+        a.hw(0x9802, 0x2101, 0x4208); a.b_cond(COND_EQ, "ob_norepel")
+        for n, op in enumerate(_outbreak_level_code(data, wild.outbreak, wild.repel)):
+            if op[0] == "lit":                             # r0 = the outbreak level, as the game loads it
+                a.ldr_lit(op[1], f"oblvl{n}", op[2])
+            else:
+                a.hw(op[1])
+        call("repel", wild.repel)
+        a.hw(0x0600, 0x2800); a.b_cond(COND_NE, "ob_norepel")
+        a.hw(0x2504)                                       # path 4: keep vanilla
+        a.b("ns_done")
+        a.label("ob_norepel")
+        if clone is not None:
+            a.hw(0x2501)                                   # movs r5,#1: abilities that add rolls dry-run
+            a.b("e_norepel")                               # lead-ability classification
+        else:
+            a.b("ns_done")
+        a.label("not_outbreak")
     if clone is not None:
         # [28] = 1 when the game's own code must be dry-run: an active repel,
         # the Safari Zone, an area without a slot roll, or a non-egg lead whose
@@ -1590,6 +1682,8 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.hw(0x4051, 0x9103)                                   # eors r1,r2; str r1,[sp,#12]
     a.ldr_lit(0, "rng", pid.rng_value)
     a.hw(0x6806, 0x9606)                                   # ldr r6,[r0]; str r6,[sp,#24] (s0)
+    if wild.outbreak is not None:
+        a.hw(0x9807, 0x2804); a.b_cond(COND_EQ, "use_s0")  # path 4: no search
     a.ldr_lit(7, "attempts", attempts)
     a.ldr_lit(4, "maxiter", attempts * WILD_MAX_ITERATION_FACTOR)
     # Attempt 0 is vanilla's own attempt.
@@ -1644,6 +1738,8 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.ldr_lit(0, "ime", REG_IME_ADDR)
     a.hw(0x8801, 0x9100, 0x2100, 0x8001)                   # save IME; IME = 0
     a.hw(0x9701)                                           # str r7,[sp,#4]
+    if wild.outbreak is not None:
+        a.hw(0x6938, 0x2802); a.b_cond(COND_EQ, "ob_eval")     # outbreak: nature onward
     a.hw(0x69F8, 0x2800); a.b_cond(COND_EQ, "fast")        # ldr r0,[r7,#28]; need slot/level?
     # Slow path: the game's own slot, level and repel functions.
     a.hw(0x2600)                                           # movs r6,#0 (slot)
@@ -1686,6 +1782,13 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.ldr_lit(2, "mul", LCG_MULTIPLIER)
     a.ldr_lit(3, "inc", LCG_INCREMENT)
     a.hw(0x4350, 0x18C0, 0x4350, 0x18C0)                   # two LCG steps
+    if wild.outbreak is not None:
+        a.b("nature")
+        a.label("ob_eval")
+        a.ldr_lit(1, "rng", pid.rng_value)
+        a.hw(0x6808)                                       # ldr r0,[r1]
+        a.ldr_lit(2, "mul", LCG_MULTIPLIER)
+        a.ldr_lit(3, "inc", LCG_INCREMENT)
 
     def mod25_r1() -> None:                                # r1 %= 25 for r1 <= 65656; clobbers r7
         a.ldr_lit(7, "k2621", 2621)
@@ -1748,6 +1851,7 @@ def patch_wild(data: bytearray, spec: RomSpec, plan: OddsPlan, pid: PidLoopSite)
     cave = find_free_space(data, size + clone_size + 8)
     clone_base = (cave + size + 3) & ~3
     code, stub_try, stub_fish, labels = build_wild_hook(cave, data, wild, pid, plan.reroll_attempts, clone_base)
+    outbreak_patch = _entry_patch(wild.outbreak, labels["stub2"]) if wild.outbreak is not None else b""
     if len(code) != size:
         raise ValueError("wild: hook size changed between passes.")
     block = b""
@@ -1764,9 +1868,13 @@ def patch_wild(data: bytearray, spec: RomSpec, plan: OddsPlan, pid: PidLoopSite)
         data[clone_base:clone_base + len(block)] = block
     data[wild.try_generate:wild.try_generate + len(try_patch)] = try_patch
     data[wild.fishing:wild.fishing + len(fish_patch)] = fish_patch
+    if outbreak_patch:
+        data[wild.outbreak:wild.outbreak + len(outbreak_patch)] = outbreak_patch
     detail = "; nature via PickWildMonNature" if wild.nature_fn else ""
     if clone is not None:
         detail = f"; dry-runs a copy of 0x{clone.start:06X}-0x{clone.end:06X} at 0x{clone_base:06X}"
+    if wild.outbreak is not None:
+        detail += f"; mass outbreaks at 0x{wild.outbreak:06X}"
     return [
         f"0x{wild.try_generate:06X}/0x{wild.fishing:06X}: TryGenerateWildMon / fishing "
         f"-> wild hook at 0x{cave:06X} ({len(code)} bytes; up to {plan.reroll_attempts} attempts{detail})",

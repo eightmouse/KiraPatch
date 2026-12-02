@@ -87,8 +87,17 @@ keep those bytes identical by moving the stack 1 KB down overflowed the small
 main stack into IWRAM variables and crashed an Emerald battle, so it was
 removed.
 
-Not boosted yet: Unown in the Tanoby chambers (FRLG), Feebas and mass
-outbreaks (RS, Emerald). They stay exactly vanilla.
+Mass outbreaks (RS, Emerald): `SetUpMassOutbreakEncounter` gets the same kind
+of entry stub. It has no slot or level roll (the species and level are
+fixed), so attempts start at the nature roll. If the encounter asks for a repel
+check and an active repel blocks the outbreak level (loaded with the game's own
+instructions), no attempt can change that, so vanilla's result is kept. In
+Emerald the outbreak function directly follows `GenerateFishingWildMon`, so it
+is part of the relocated copy, and leads with extra rolls (Cute Charm and
+Synchronize) go through it exactly as in `TryGenerateWildMon`.
+
+Not boosted yet: Unown in the Tanoby chambers (FRLG) and Feebas (RS, Emerald).
+They stay exactly vanilla.
 
 ## CPU sweeps
 
@@ -124,6 +133,18 @@ vanilla attempt must stay blocked. Half the encounters set the repel flag.
 | Emerald, Static lead, partly Electric table | 1/64 | 5,000 | 77 | 1/65 | pass |
 | Emerald, Keen Eye lead (level 20) | 1/64 | 5,000 | 60 | 1/63 | pass (1,237 cancelled) |
 | Emerald, repel with a level 3 lead | 1/64 | 4,000 | 44 | 1/68 | pass (1,159 blocked) |
+| Ruby, mass outbreak | 1/64 | 5,000 | 84 | 1/60 | pass |
+| Ruby, mass outbreak | 1/1 | 100 | 100 | 100% | pass |
+| Ruby, outbreak, repel with a level 3 lead | 1/64 | 2,000 | 36 | 1/56 | pass |
+| Ruby, outbreak, repel with a level 40 lead | 1/64 | 2,000 | 17 | 1/59 of 1,000 unblocked | pass (1,000 blocked, kept vanilla) |
+| Sapphire, mass outbreak | 1/64 | 2,000 | 36 | 1/56 | pass |
+| Emerald, mass outbreak | 1/64 | 5,000 | 84 | 1/60 | pass |
+| Emerald, mass outbreak | 1/1 | 100 | 100 | 100% | pass |
+| Emerald, outbreak, Synchronize lead | 1/64 | 2,000 | 22 | 1/91 | pass |
+| Emerald, outbreak, Cute Charm lead | 1/64 | 2,000 | 29 | 1/69 | pass |
+| Emerald, outbreak, Hustle / Static / Keen Eye lead | 1/64 | 2,000 each | 36 each | 1/56 | pass |
+| Emerald, outbreak, repel with a level 3 lead | 1/64 | 2,000 | 36 | 1/56 | pass |
+| Emerald, outbreak, repel with a level 40 lead | 1/64 | 2,000 | 17 | 1/59 of 1,000 unblocked | pass (1,000 blocked, kept vanilla) |
 
 Cost per encounter: about 250,000 to 500,000 instructions at 1/64 against about
 170,000 unpatched (a few frames during the battle transition), and roughly 3
@@ -138,7 +159,15 @@ python tools/cpu_sweep.py ".roms/Pokemon - Fire Red.gba" --wild --mode pidloop -
 python tools/cpu_sweep.py ".roms/Pokemon - Fire Red.gba" --wild --mode pidloop --patch-odds 64 --repel-lead-level 3
 python tools/cpu_sweep.py ".roms/Pokemon - Fire Red.gba" --wild --mode pidloop --patch-odds 64 --table 0x083C7890 --rod 2
 python tools/cpu_sweep.py ".roms/Pokemon - Emerald.gba" --wild --mode pidloop --patch-odds 64 --flags 3 --lead 63 0 20
+python tools/cpu_sweep.py ".roms/Pokemon - Emerald.gba" --wild --mode pidloop --patch-odds 64 --flags 3 --outbreak 300 20 --lead 35 0 20
+python tools/check_outbreaks.py
 ```
+
+Shiny outbreak Pokemon (`tools/check_outbreaks.py`, PKHeX.Core 26.10.18): the TV
+outbreaks Seedot on Route 102 and Skitty on Route 116, 3 each in Ruby and
+Emerald at 1/1, all 12 shiny, identical to vanilla at the committed state,
+legal, encounter `SwarmGrass50`, `Method_1`. The Synchronize outbreak sweep's
+1/91 is within normal spread for 2,000 encounters.
 
 ## Gameplay checks
 
@@ -187,6 +216,7 @@ the encounter at vanilla's point in the frame. The samples are small.
 
 ## Still open
 
-- Unown in the Tanoby chambers; Feebas and mass outbreaks.
+- Unown in the Tanoby chambers; Feebas.
+- Mass outbreaks have harness sweeps and PKHeX checks, but no gameplay check yet.
 - Rock Smash and Sweet Scent go through `TryGenerateWildMon` and are covered
   by the same hook, but have no dedicated sweep.

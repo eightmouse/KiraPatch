@@ -63,9 +63,17 @@ In Emerald, a Cute Charm, Static, Magnet Pull, Keen Eye or Intimidate lead (or a
 
 ## What Stays at Normal Odds
 These use their own code paths and aren't boosted yet:
-- eggs
+- Daycare eggs (gift eggs like Togepi and Wynaut are boosted)
 - Unown in the Tanoby Ruins (FireRed/LeafGreen)
-- Feebas and mass outbreaks (Ruby/Sapphire/Emerald)
+- Feebas (Ruby/Sapphire/Emerald)
+- Mass outbreaks (Ruby/Sapphire/Emerald) in 3.0.0; see below
+
+## Coming in the Next Release
+Already done and tested in the repo, but not in the 3.0.0 download yet:
+- **Mass outbreaks** (Ruby/Sapphire/Emerald, the TV outbreaks like Seedot and Skitty) get boosted odds too, including with ability leads and repels. Shiny outbreak Pokemon check out legal in PKHeX.
+- Gift eggs and roamers are now verified as well (they were already boosted in 3.0.0).
+
+Still being worked on: Feebas, Tanoby Unown, then daycare eggs.
 
 ## How Do I Patch The ROM?
 ### Standalone Windows EXE
