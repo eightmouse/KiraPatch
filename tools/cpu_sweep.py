@@ -5,22 +5,34 @@ Vanilla mode (default) checks that the ROM's own CreateMon matches the
 pure-Python Method 1 model for every seed: same PID, same IVs, same RNG
 state afterwards, valid checksum, right species and trainer ID.
 
+Patched mode (--patch-odds N) patches the clean ROM in memory with the
+current shiny_patcher.py and checks every generated Pokemon against the
+unpatched ROM: the result must be byte-identical to what vanilla CreateMon
+produces when started from the RNG state of the accepted attempt. It also
+reports the measured shiny rate, RNG calls per Pokemon, and whether state
+leaks between back-to-back calls.
+
 Example:
     $env:PYTHONPATH = (Resolve-Path artifacts/tooling_dependencies).Path
     python tools/cpu_sweep.py ".roms/Pokemon - Fire Red.gba" --seeds 100000
+    python tools/cpu_sweep.py ".roms/Pokemon - Fire Red.gba" --patch-odds 256 --seeds 2000
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import random
 import sys
 import time
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from gen3_cpu import Gen3Cpu, method1_from_seed  # noqa: E402
+from gen3_cpu import Gen3Cpu, lcg_next, method1_from_seed  # noqa: E402
 
 DEFAULT_SPECIES = (1, 4, 7)  # Bulbasaur, Charmander, Squirtle (internal ID == dex ID for Gen 1)
 
@@ -30,12 +42,14 @@ def sweep_vanilla(cpu: Gen3Cpu, seeds: int, rng_seed: int, species: tuple[int, .
     picker = random.Random(rng_seed)
     failures: list[dict] = []
     shinies = 0
+    checked = 0
     started = time.perf_counter()
     for i in range(seeds):
         seed = picker.getrandbits(32)
         tid, sid = picker.getrandbits(16), picker.getrandbits(16)
         sp = species[i % len(species)]
         mon = cpu.create_mon(seed=seed, species=sp, level=level, tid=tid, sid=sid)
+        checked += 1
         exp = method1_from_seed(seed)
         problems = []
         if not mon.checksum_valid:
@@ -60,7 +74,6 @@ def sweep_vanilla(cpu: Gen3Cpu, seeds: int, rng_seed: int, species: tuple[int, .
             if len(failures) >= max_failures:
                 break
     elapsed = time.perf_counter() - started
-    checked = i + 1 if seeds else 0
     return {
         'mode': 'vanilla',
         'rom': cpu.sym.name,
@@ -77,6 +90,153 @@ def sweep_vanilla(cpu: Gen3Cpu, seeds: int, rng_seed: int, species: tuple[int, .
     }
 
 
+def advance(seed: int, steps: int) -> int:
+    for _ in range(steps):
+        seed = lcg_next(seed)
+    return seed
+
+
+def patch_in_memory(clean: bytes, odds: int, mode: str = 'auto'):
+    """Patch with the current shiny_patcher.py, refusing any debug overrides."""
+    debug = sorted(k for k in os.environ if k.startswith('KIRAPATCH_DEBUG'))
+    if debug:
+        raise SystemExit(f'refusing to measure with debug overrides set: {debug}')
+    import shiny_patcher as sp
+    spec = sp.ROM_SPECS_BY_CRC[zlib.crc32(clean) & 0xFFFFFFFF]
+    plan = sp.build_odds_plan(odds, mode)
+    data = bytearray(clean)
+    changes = sp.patch_data(data, spec, plan)
+    return bytes(data), plan, changes
+
+
+def wilson(k: int, n: int, z: float = 2.576) -> tuple[float, float]:
+    """99% Wilson interval for a binomial rate."""
+    if n == 0:
+        return (0.0, 1.0)
+    p = k / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+def sweep_patched(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed: int,
+                  species: tuple[int, ...], level: int, cost_samples: int = 5,
+                  max_failures: int = 20) -> dict:
+    picker = random.Random(rng_seed)
+    max_attempts = plan.reroll_attempts  # total attempts, including the first roll
+    failures: list[dict] = []
+    shinies = capped = over_cap = odd_call_counts = checked = 0
+    attempts_hist: dict[int, int] = {}
+    started = time.perf_counter()
+    for i in range(seeds):
+        seed = picker.getrandbits(32)
+        tid, sid = picker.getrandbits(16), picker.getrandbits(16)
+        sp = species[i % len(species)]
+        mon = patched.create_mon(seed=seed, species=sp, level=level, tid=tid, sid=sid)
+        checked += 1
+        calls = mon.random_calls
+        problems = []
+        if calls % 4:
+            odd_call_counts += 1
+            problems.append(f'{calls} Random() calls is not a whole number of 4-call attempts')
+        attempts = calls // 4
+        attempts_hist[attempts] = attempts_hist.get(attempts, 0) + 1
+        if attempts > max_attempts:
+            over_cap += 1
+            problems.append(f'{attempts} attempts exceeds cap {max_attempts}')
+        if mon.is_shiny:
+            shinies += 1
+        elif attempts < max_attempts:
+            problems.append(f'stopped non-shiny after {attempts}/{max_attempts} attempts')
+        else:
+            capped += 1
+        # Invisibility check: vanilla CreateMon started at the accepted attempt's RNG state.
+        start = advance(seed, max(0, calls - 4))
+        ref = vanilla.create_mon(seed=start, species=sp, level=level, tid=tid, sid=sid)
+        if ref.raw != mon.raw:
+            diff = [o for o in range(100) if ref.raw[o] != mon.raw[o]]
+            problems.append(f'differs from vanilla-at-later-seed at bytes {diff[:12]}')
+        if ref.rng_after != mon.rng_after:
+            problems.append('RNG state after differs from vanilla-at-later-seed')
+        if problems:
+            failures.append({'index': i, 'seed': f'0x{seed:08X}', 'species': sp, 'tid': tid,
+                             'sid': sid, 'random_calls': calls, 'problems': problems})
+            if len(failures) >= max_failures:
+                break
+    elapsed = time.perf_counter() - started
+
+    # Cost: instruction counts on a few calls, to estimate work per attempt.
+    cost = []
+    for _ in range(cost_samples):
+        seed = picker.getrandbits(32)
+        tid, sid = picker.getrandbits(16), picker.getrandbits(16)
+        m = patched.create_mon(seed=seed, species=species[0], level=level, tid=tid, sid=sid,
+                               count_instructions=True)
+        cost.append({'attempts': m.random_calls // 4, 'instructions': m.instructions})
+    v = vanilla.create_mon(seed=1, species=species[0], level=level, tid=1, sid=2,
+                           count_instructions=True)
+    per_attempt = [c['instructions'] / c['attempts'] for c in cost if c['attempts']]
+    avg_per_attempt = sum(per_attempt) / len(per_attempt) if per_attempt else None
+
+    lo, hi = wilson(shinies, checked)
+    target = 1.0 / plan.effective_one_in
+    return {
+        'mode': 'patched',
+        'rom': patched.sym.name,
+        'requested_odds': plan.requested_odds,
+        'planned_one_in': round(plan.effective_one_in, 2),
+        'max_attempts': max_attempts,
+        'seeds_checked': checked,
+        'sweep_rng_seed': rng_seed,
+        'shinies': shinies,
+        'measured_one_in': round(checked / shinies, 2) if shinies else None,
+        'measured_one_in_99pct': [round(1 / hi, 1) if hi else None, round(1 / lo, 1) if lo else None],
+        'rate_consistent_with_plan': lo <= target <= hi,
+        'hit_cap_non_shiny': capped,
+        'over_cap': over_cap,
+        'non_multiple_of_4_rng_calls': odd_call_counts,
+        'attempts_histogram_top': sorted(attempts_hist.items(), key=lambda kv: -kv[1])[:10],
+        'vanilla_instructions': v.instructions,
+        'cost_samples': cost,
+        'instructions_per_attempt_avg': round(avg_per_attempt) if avg_per_attempt else None,
+        'worst_case_instructions_est': round(max_attempts * avg_per_attempt) if avg_per_attempt else None,
+        'failures': failures,
+        'passed': not failures and checked == seeds,
+        'seconds': round(elapsed, 1),
+    }
+
+
+def leak_test(patched: Gen3Cpu, plan, pairs: int, rng_seed: int, species: int, level: int) -> dict:
+    """Two CreateMon calls in a row without clearing RAM, as happens in the real game.
+
+    If the second call does fewer attempts than allowed without finding a
+    shiny, state from the first call leaked into it.
+    """
+    picker = random.Random(rng_seed)
+    max_attempts = plan.reroll_attempts
+    short = []
+    second_shinies = 0
+    for _ in range(pairs):
+        tid, sid = picker.getrandbits(16), picker.getrandbits(16)
+        patched.create_mon(seed=picker.getrandbits(32), species=species, level=level, tid=tid, sid=sid)
+        m = patched.create_mon(seed=picker.getrandbits(32), species=species, level=level, tid=tid,
+                               sid=sid, fresh_ram=False)
+        attempts = m.random_calls // 4
+        if m.is_shiny:
+            second_shinies += 1
+        elif attempts < max_attempts:
+            short.append(attempts)
+    return {
+        'pairs': pairs,
+        'max_attempts': max_attempts,
+        'second_call_shinies': second_shinies,
+        'second_call_stopped_early_non_shiny': len(short),
+        'early_stop_attempts_seen': sorted(set(short))[:10],
+        'leak_detected': bool(short),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('rom', type=Path)
@@ -85,10 +245,24 @@ def main() -> int:
     ap.add_argument('--level', type=int, default=5)
     ap.add_argument('--species', type=int, nargs='+', default=list(DEFAULT_SPECIES))
     ap.add_argument('--output', type=Path, help='write the JSON report here')
+    ap.add_argument('--patch-odds', type=int, help='patch the ROM in memory at 1/N and check the result')
+    ap.add_argument('--mode', default='auto', help='patch mode for --patch-odds (default: auto)')
+    ap.add_argument('--leak-pairs', type=int, default=200, help='back-to-back call pairs for the leak test')
     args = ap.parse_args()
 
-    cpu = Gen3Cpu(args.rom)
-    report = sweep_vanilla(cpu, args.seeds, args.rng_seed, tuple(args.species), args.level)
+    clean = args.rom.read_bytes()
+    vanilla = Gen3Cpu(clean)
+    if args.patch_odds is None:
+        report = sweep_vanilla(vanilla, args.seeds, args.rng_seed, tuple(args.species), args.level)
+    else:
+        patched_bytes, plan, changes = patch_in_memory(clean, args.patch_odds, args.mode)
+        patched = Gen3Cpu(patched_bytes, vanilla.sym, base_rom=clean)
+        report = sweep_patched(patched, vanilla, plan, args.seeds, args.rng_seed,
+                               tuple(args.species), args.level)
+        report['leak_test'] = leak_test(patched, plan, args.leak_pairs, args.rng_seed + 1,
+                                        args.species[0], args.level)
+        report['passed'] = report['passed'] and not report['leak_test']['leak_detected']
+        report['patch_changes'] = changes
     text = json.dumps(report, indent=2)
     print(text)
     if args.output:

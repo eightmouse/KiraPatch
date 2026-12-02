@@ -102,6 +102,7 @@ class GeneratedMon:
     checksum_valid: bool
     rng_after: int
     instructions: int | None
+    random_calls: int = 0     # how many times Random() ran during the call
 
     @property
     def tid(self) -> int:
@@ -170,15 +171,27 @@ def _safe_bl(rom: bytes, offset: int) -> int | None:
 class Gen3Cpu:
     """One emulator instance holding one ROM. Reuse it across many calls."""
 
-    def __init__(self, rom_path: Path | str, symbols: GameSymbols | None = None, *, verify: bool = True):
-        rom = Path(rom_path).read_bytes()
-        crc = zlib.crc32(rom) & MASK32
+    def __init__(self, rom: Path | str | bytes, symbols: GameSymbols | None = None, *,
+                 base_rom: bytes | None = None, verify: bool = True):
+        """Load a ROM.
+
+        For a patched ROM, pass the clean ROM it was made from as `base_rom`:
+        the address table is verified against the clean bytes (patching moves
+        calls around, so the patched bytes would not pass the checks).
+        """
+        rom = rom if isinstance(rom, (bytes, bytearray)) else Path(rom).read_bytes()
+        rom = bytes(rom)
+        reference = bytes(base_rom) if base_rom is not None else rom
+        crc = zlib.crc32(reference) & MASK32
         self.sym = symbols or SYMBOLS.get(crc)
         if self.sym is None:
             raise ValueError(f'no symbol table for ROM CRC32 0x{crc:08X}')
         if verify:
-            verify_symbols(rom, self.sym)
+            verify_symbols(reference, self.sym)
+        if len(rom) != len(reference):
+            raise ValueError('patched ROM size differs from its base ROM')
         self.rom = rom
+        self.patched = base_rom is not None
 
         uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
         uc.mem_map(ROM_BASE, 0x02000000)  # ROM + mirrors window, read/exec
@@ -236,29 +249,42 @@ class Gen3Cpu:
         uc.reg_write(UC_ARM_REG_LR, RETURN_SENTINEL | 1)
 
         counter = [0]
-        hook = None
+        hooks = []
         if count_instructions:
             def on_code(_uc, _addr, _size, _data):
                 counter[0] += 1
-            hook = uc.hook_add(UC_HOOK_CODE, on_code)
+            hooks.append(uc.hook_add(UC_HOOK_CODE, on_code))
+        randoms = [0]
+
+        def on_random(_uc, _addr, _size, _data):
+            randoms[0] += 1
+        # Fires once per Random() call: hook only Random's first instruction.
+        hooks.append(uc.hook_add(UC_HOOK_CODE, on_random, begin=self.sym.random, end=self.sym.random))
         try:
             uc.emu_start(func | 1, RETURN_SENTINEL, count=max_instructions)
         except UcError as exc:
             raise RuntimeError(f'emulation fault calling 0x{func:08X}: {exc}') from exc
         finally:
-            if hook is not None:
+            for hook in hooks:
                 uc.hook_del(hook)
         pc = uc.reg_read(UC_ARM_REG_PC) & ~1
         if pc != RETURN_SENTINEL:
             raise RuntimeError(f'call to 0x{func:08X} did not return (stopped at 0x{pc:08X})')
+        self.last_random_calls = randoms[0]
         return counter[0] if count_instructions else None
 
     def create_mon(self, *, seed: int, species: int, level: int, tid: int, sid: int,
                    fixed_iv: int = USE_RANDOM_IVS, has_fixed_personality: bool = False,
                    fixed_personality: int = 0, ot_id_type: int = OT_ID_PLAYER_ID,
-                   fixed_ot_id: int = 0, count_instructions: bool = False) -> GeneratedMon:
-        """CreateMon(mon, species, level, fixedIV, hasFixedPersonality, fixedPersonality, otIdType, fixedOtId)."""
-        self.reset_ram()
+                   fixed_ot_id: int = 0, count_instructions: bool = False,
+                   fresh_ram: bool = True) -> GeneratedMon:
+        """CreateMon(mon, species, level, fixedIV, hasFixedPersonality, fixedPersonality, otIdType, fixedOtId).
+
+        fresh_ram=False keeps EWRAM/IWRAM (including the stack) from the
+        previous call, to test for state that leaks between calls.
+        """
+        if fresh_ram:
+            self.reset_ram()
         self.set_trainer_id(tid, sid)
         self.write_u32(self.sym.rng_value, seed)
         n = self.call(self.sym.create_mon, [
@@ -275,7 +301,7 @@ class Gen3Cpu:
             iv_word = struct.unpack_from('<I', decrypted, 40)[0]
             ok = True
         return GeneratedMon(raw, pid, otid, species_out, iv_word, ok,
-                            self.read_u32(self.sym.rng_value), n)
+                            self.read_u32(self.sym.rng_value), n, self.last_random_calls)
 
 
 # -- pure-Python reference model --------------------------------------------
