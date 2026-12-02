@@ -2648,9 +2648,13 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.label("search")
     a.hw(0xB5F0, 0xB088)                                   # push {r4-r7,lr}; sub sp,#32
     a.hw(0x9000, 0x9101, 0x9202, 0x9304)                   # str r0-r3 -> [sp,#0/4/8/16]
-    # [28] = 1 if slot and level matter: repel check, an Unown slot, or an
+    # [28] = 1 if slot and level matter: an active repel, an Unown slot, or an
     # area TryGenerateWildMon handles without a slot roll.
-    a.hw(0x2501, 0x9802, 0x2801); a.b_cond(COND_EQ, "ns_done")   # repel
+    a.hw(0x2501, 0x9802, 0x2801); a.b_cond(COND_NE, "no_repel_flag")
+    a.hw(0x2000)                                           # movs r0,#0: level 0 passes unless a repel is active
+    call("repel", wild.repel)
+    a.hw(0x0600, 0x2800); a.b_cond(COND_EQ, "ns_done")     # repel active: need slot and level
+    a.label("no_repel_flag")
     a.hw(0x9804, 0x210A, 0x2800); a.b_cond(COND_NE, "count")     # fishing: 10 slots
     a.hw(0x9801, 0x210C, 0x2800); a.b_cond(COND_EQ, "count")     # land: 12 slots
     a.hw(0x2105, 0x2801); a.b_cond(COND_EQ, "count")             # water: 5 slots

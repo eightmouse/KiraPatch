@@ -377,10 +377,10 @@ class Gen3Cpu:
         try:
             if fishing_rod is None:
                 n = self.call(self.sym.try_generate_wild, [info, area, flags],
-                              count_instructions=count_instructions)
+                              count_instructions=count_instructions, max_instructions=400_000_000)
             else:
                 n = self.call(self.sym.generate_fishing, [info, fishing_rod],
-                              count_instructions=count_instructions)
+                              count_instructions=count_instructions, max_instructions=400_000_000)
         finally:
             self.uc.hook_del(hook)
         generated = self.last_return & 0xFF
