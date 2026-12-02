@@ -151,8 +151,10 @@ FireRed saves checked with headless PKHeX.Core 26.3.6 and 26.10.18:
 
 Ruby saves (patched 1/1 and 1/64), checked with PKHeX.Core 26.10.18: both
 starters (Torchic, Mudkip) shiny, legal, Method 1; 8 wild Pokemon from Route
-101 grass, all shiny and legal (3 Method 1, 5 Method 4). No unpatched Ruby
-baseline yet.
+101 grass, all shiny and legal (3 Method 1, 5 Method 4). An unpatched
+Sapphire save (Route 101 grass, party and PC box) gives 19 wild Pokemon:
+10 Method 1, 1 Method 2, 8 Method 4. The patched mix is in line with vanilla
+for Ruby/Sapphire too.
 
 These results also stand for Sapphire. Every function the hooks touch or
 call (`CreateMon` through `CreateMonWithNature`, `Random`, the
@@ -170,7 +172,6 @@ the encounter at vanilla's point in the frame. The samples are small.
 ## Still open
 
 - Emerald gameplay checks.
-- An unpatched Ruby baseline for the Method 1/2/4 mix.
 - Unown in the Tanoby chambers; Feebas and mass outbreaks.
 - Rock Smash and Sweet Scent go through `TryGenerateWildMon` and are covered
   by the same hook, but have no dedicated sweep.

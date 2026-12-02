@@ -18,6 +18,7 @@
     "tests/test_wild_hook.py",
     "tools/build_logo_icon.py",
     "tools/cpu_sweep.py",
+    "tools/extract_gen3_boxes_from_save.py",
     "tools/extract_gen3_party_from_save.py",
     "tools/extract_gen3_party_from_state.py",
     "tools/gen3_cpu.py",
