@@ -80,6 +80,7 @@ class GameSymbols:
     sample_land_info: int | None = None
     player_party: int | None = None       # gPlayerParty (repel checks read the lead)
     repel_var_offset: int = 0x1040        # VAR_REPEL_STEP_COUNT in save block 1 (FRLG)
+    repel_var_address: int | None = None  # absolute address where save block 1 is static (RS)
 
 
 # Derived from the ROM bytes and cross-checked against the pret decomp layout:
@@ -126,6 +127,12 @@ SYMBOLS: dict[int, GameSymbols] = {
         rng_value=0x03004818,
         save_block2_ptr=None,
         save_block2_static=0x02024EA4,
+        try_generate_wild=0x08084ED0,
+        generate_fishing=0x08084F38,
+        enemy_party=0x030045C0,
+        player_party=0x03004360,
+        repel_var_address=0x02026AB6,  # gSaveBlock1.vars[VAR_REPEL_STEP_COUNT - 0x4000]
+        sample_land_info=0x0839C528,  # Route 101
     ),
     0x9CC4410E: GameSymbols(
         name='sapphire_rev2',
@@ -136,6 +143,12 @@ SYMBOLS: dict[int, GameSymbols] = {
         rng_value=0x03004818,
         save_block2_ptr=None,
         save_block2_static=0x02024EA4,
+        try_generate_wild=0x08084ED0,
+        generate_fishing=0x08084F38,
+        enemy_party=0x030045C0,
+        player_party=0x03004360,
+        repel_var_address=0x02026AB6,  # gSaveBlock1.vars[VAR_REPEL_STEP_COUNT - 0x4000]
+        sample_land_info=0x0839C370,  # Route 101
     ),
     0x1F1C08FB: GameSymbols(
         name='emerald',
@@ -341,7 +354,8 @@ class Gen3Cpu:
     def generate_wild(self, *, seed: int, tid: int, sid: int, info: int | None = None, area: int = 0,
                       flags: int = 0, fishing_rod: int | None = None, fresh_ram: bool = True,
                       count_instructions: bool = False, repel_steps: int = 0,
-                      lead_level: int = 0, map_num: int | None = None) -> GeneratedMon:
+                      lead_level: int = 0, map_num: int | None = None,
+                      ram_writes: tuple[tuple[int, bytes], ...] = ()) -> GeneratedMon:
         """TryGenerateWildMon(info, area, flags), or GenerateFishingEncounter(info, rod).
 
         The result is gEnemyParty[0]. `commit_state` on the returned object is
@@ -354,13 +368,16 @@ class Gen3Cpu:
         if fresh_ram:
             self.reset_ram()
         self.set_trainer_id(tid, sid)
+        for address, value in ram_writes:  # e.g. game flags such as the Safari Zone flag
+            self.write(address, value)
         if map_num is not None:  # gSaveBlock1Ptr->location.mapNum (Unown chambers use it)
             self.write(SAVEBLOCK1_BUFFER + 5, bytes([map_num]))
         if repel_steps:
             # VAR_REPEL_STEP_COUNT and a healthy, non-egg lead (HP and level live
             # in the unencrypted party extension; the all-zero box data reads as
             # a valid non-egg).
-            self.write(SAVEBLOCK1_BUFFER + self.sym.repel_var_offset, struct.pack('<H', repel_steps))
+            repel_at = self.sym.repel_var_address or SAVEBLOCK1_BUFFER + self.sym.repel_var_offset
+            self.write(repel_at, struct.pack('<H', repel_steps))
             self.write(self.sym.player_party + 84, bytes([lead_level]))
             self.write(self.sym.player_party + 86, struct.pack('<H', 20))
         self.write_u32(self.sym.rng_value, seed)

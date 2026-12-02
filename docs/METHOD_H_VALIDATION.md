@@ -1,7 +1,7 @@
 # Wild Encounter (Method H) Validation
 
-Wild Pokemon are generated as one chain. This covers FireRed and LeafGreen;
-Ruby, Sapphire and Emerald (Emerald adds ability-based rolls) are next.
+Wild Pokemon are generated as one chain. This covers FireRed, LeafGreen,
+Ruby and Sapphire; Emerald (which adds ability-based rolls) is next.
 Starters, gifts and legendaries are in [Method 1 validation](METHOD1_VALIDATION.md).
 
 ## The vanilla chain
@@ -19,6 +19,14 @@ From pret `pokefirered` `src/wild_encounter.c` and `src/pokemon.c`:
 Whether an encounter happens at all is rolled with a separate generator and
 does not touch this sequence. Unown in the Tanoby chambers use their own
 letter-based loop.
+
+Ruby/Sapphire (pret `pokeruby`) have the same chain under different names:
+`GenerateWildMon(info, area, checkRepel)`, `GenerateFishingWildMon(info, rod)`
+and `CreateWildMon`, which gets the nature from `PickWildMonNature()`. Outside
+the Safari Zone that is `Random() % 25`. In the Safari Zone it usually
+shuffles the natures first (about 300 extra `Random()` calls) to match the
+PokeBlock in use. There is no Unown branch. Feebas on Route 119 and mass
+outbreaks create their Pokemon through their own paths.
 
 ## Why the whole chain is rerolled
 
@@ -42,11 +50,14 @@ The hook runs at the entry of `TryGenerateWildMon` and
    starts where the previous one ended, so attempts are independent.
 2. Vanilla's own first attempt is kept if it is blocked by repel, is Unown,
    or no shiny is found. Later blocked or Unown attempts are skipped.
+   On Ruby/Sapphire the dry-run calls the game's own `PickWildMonNature`, so
+   the Safari Zone's extra rolls are reproduced exactly.
 3. The chosen start state is committed at vanilla's point in the frame (the
    same scanline wait as Method 1), and the original function then runs
    unchanged.
 
-Not boosted yet: Unown in the Tanoby chambers.
+Not boosted yet: Unown in the Tanoby chambers (FRLG), Feebas and mass
+outbreaks (RS). They stay exactly vanilla.
 
 ## CPU sweeps
 
@@ -67,6 +78,13 @@ vanilla attempt must stay blocked. Half the encounters set the repel flag.
 | FireRed, Super Rod | 1/64 | 20,000 | 324 | 1/62 | pass |
 | FireRed, Tanoby chamber (Unown) | 1/1 | 300 | 0 | not boosted | pass (none rerolled) |
 | LeafGreen, Route 1 grass | 1/64 | 50,000 | 793 | 1/63 | pass |
+| Ruby, Route 101 grass | 1/64 | 100,000 | 1,532 | 1/65 | pass |
+| Ruby, Route 101 grass | 1/1 | 1,000 | 999 | 99.9% | pass |
+| Ruby, repel with level 3 lead | 1/64 | 20,000 | 209 | 1/68 | pass (5,811 blocked) |
+| Ruby, surfing | 1/64 | 20,000 | 325 | 1/62 | pass |
+| Ruby, Super Rod | 1/64 | 20,000 | 341 | 1/59 | pass |
+| Ruby, Safari Zone flag set | 1/64 | 300 | 6 | small sample | pass |
+| Sapphire, Route 101 grass | 1/64 | 50,000 | 758 | 1/66 | pass |
 
 Cost per encounter: about 250,000 to 500,000 instructions at 1/64 against about
 170,000 unpatched (a few frames during the battle transition), and roughly 3
@@ -95,8 +113,9 @@ the encounter at vanilla's point in the frame. The samples are small.
 
 ## Still open
 
-- Ruby, Sapphire and Emerald (Emerald: Synchronize, Cute Charm, Static,
-  Magnet Pull and level-boosting abilities add rolls).
-- Unown in the Tanoby chambers.
+- Emerald (Synchronize, Cute Charm, Static, Magnet Pull and level-boosting
+  abilities add rolls).
+- Gameplay checks on Ruby and Sapphire.
+- Unown in the Tanoby chambers; Feebas and mass outbreaks.
 - Rock Smash and Sweet Scent go through `TryGenerateWildMon` and are covered
   by the same hook, but have no dedicated sweep.

@@ -2454,7 +2454,7 @@ def patch_data_pidloop(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[s
     data[site.pid_site:site.pid_site + PIDLOOP_SITE_SIZE] = build_pidloop_site_patch(
         site, cave + PIDLOOP_HOOK_ENTRY, call_via_r1)
     changes = []
-    if spec.game_code in {"BPRE", "BPGE"}:
+    if spec.game_code in {"BPRE", "BPGE", "AXVE", "AXPE"}:
         changes = patch_wild(data, spec, plan, site)
     return changes + [
         f"0x{site.pid_site:06X}: CreateBoxMon personality -> pidloop hook at 0x{cave:06X} "
@@ -2506,8 +2506,10 @@ class WildSites:
     level: int             # ChooseWildMonLevel
     repel: int             # IsWildLevelAllowedByRepel
     random: int            # Random
-    umod: int              # __umodsi3
+    umod: int | None       # __umodsi3 (FRLG)
     enemy_party: int       # gEnemyParty (for tooling)
+    nature_fn: int | None = None  # PickWildMonNature (RS: Safari Zone adds rolls)
+    unown_branch: bool = True     # GenerateWildMon special-cases Unown (FRLG)
 
 
 def _bl_targets(data: bytearray, start: int, end: int) -> list[tuple[int, int]]:
@@ -2549,48 +2551,67 @@ def _function_start(data: bytearray, inside: int, limit: int = 0x200) -> int:
 
 
 def find_wild_sites(data: bytearray, spec: RomSpec, random_target: int) -> WildSites:
-    if spec.game_code not in {"BPRE", "BPGE"}:
-        raise ValueError("wild encounters are only supported on FireRed/LeafGreen so far.")
+    """Locate the wild generation functions.
+
+    FireRed/LeafGreen: GenerateWildMon(species, level, slot) rolls the nature
+    inline (`Random() % 25`) and special-cases Unown; its callers are
+    TryGenerateWildMon and GenerateFishingEncounter.
+    Ruby/Sapphire: CreateWildMon(species, level) gets the nature from
+    PickWildMonNature(); its callers include GenerateWildMon(info, area,
+    checkRepel) and GenerateFishingWildMon(info, rod), plus the mass outbreak
+    and Feebas paths, which are left alone.
+    """
+    if spec.game_code not in {"BPRE", "BPGE", "AXVE", "AXPE"}:
+        raise ValueError("wild encounters are not supported on this game yet.")
     create_mon = find_create_mon_start(data, canonical_cmp_site(spec).offset)
     with_nature = create_mon + FIXED_WRAPPER_LAYOUTS[0].start_delta  # CreateMonWithNature
     if not _match_halfwords(data, with_nature, FIXED_WRAPPER_LAYOUTS[0].start_sig):
         raise ValueError("wild: CreateMonWithNature not where expected.")
 
     callers = _bl_callers(data, with_nature, max(0, with_nature - 0x100000), min(len(data) - 4, with_nature + 0x100000))
-    generate = None
-    umod = None
-    for call in callers:
-        start = _function_start(data, call)
-        bls = _bl_targets(data, start, call)
-        # GenerateWildMon: ... bl Random; ...; movs r1,#25; bl __umodsi3; ...; bl CreateMonWithNature
-        rnd = [o for o, t in bls if t == random_target]
-        if rnd and read_halfword(data, call - 0x16) == 0x2119:
-            generate = start
-            umod = decode_thumb_bl_target(data, call - 0x14)
-            break
-    if generate is None:
-        raise ValueError("wild: could not find GenerateWildMon.")
-    if read_halfword(data, generate + 0x14) != 0x2CC9:  # cmp r4,#SPECIES_UNOWN
-        raise ValueError("wild: GenerateWildMon does not have the expected Unown check.")
-    literal = ((generate + 0x2A) & ~3) + ((read_halfword(data, generate + 0x2A) & 0xFF) << 2)
-    enemy_party = int.from_bytes(data[literal:literal + 4], "little")
+    if len(callers) != 1:
+        raise ValueError(f"wild: expected one wild caller of CreateMonWithNature, found {len(callers)}.")
+    call = callers[0]
+    generate = _function_start(data, call)
+    bls = _bl_targets(data, generate, call)
+
+    # gEnemyParty: the last pc-relative load of a RAM address before the call.
+    enemy_party = None
+    for pos in range(call, max(generate, call - 0x20), -2):
+        hw = read_halfword(data, pos)
+        if (hw & 0xF800) == 0x4800:
+            lit = ((pos + 4) & ~3) + ((hw & 0xFF) << 2)
+            value = int.from_bytes(data[lit:lit + 4], "little")
+            if 0x02000000 <= value < 0x02040000 or 0x03000000 <= value < 0x03008000:
+                enemy_party = value
+                break
+    if enemy_party is None:
+        raise ValueError("wild: could not find gEnemyParty.")
+    if read_halfword(data, call - 0x16) == 0x2119:  # movs r1,#25 before bl __umodsi3 (FRLG)
+        if read_halfword(data, generate + 0x14) != 0x2CC9:  # cmp r4,#SPECIES_UNOWN
+            raise ValueError("wild: GenerateWildMon does not have the expected Unown check.")
+        umod, nature_fn, unown_branch = decode_thumb_bl_target(data, call - 0x14), None, True
+    else:
+        umod, nature_fn, unown_branch = None, bls[-1][1], False  # bl PickWildMonNature
 
     gen_callers = _bl_callers(data, generate, max(0, generate - 0x2000), min(len(data) - 4, generate + 0x2000))
-    try_generate = fishing = None
-    land = water = fish_index = level = repel = None
-    for call in gen_callers:
-        start = _function_start(data, call)
-        targets = [t for _, t in _bl_targets(data, start, call)]
-        if len(targets) == 4:  # land, water/rock, level, repel
-            try_generate = start
-            land, water, level, repel = targets
-        elif len(targets) == 2:  # fishing index, level
-            fishing = start
-            fish_index, fish_level = targets
-    if None in (try_generate, fishing) or fish_level != level:
-        raise ValueError("wild: could not identify TryGenerateWildMon / GenerateFishingEncounter.")
-    return WildSites(try_generate, fishing, generate, land, water, fish_index, level, repel,
-                     random_target, umod, enemy_party)
+    entries = []
+    for c in gen_callers:
+        start = _function_start(data, c)
+        entries.append((start, [t for _, t in _bl_targets(data, start, c)]))
+    full = [(st, t) for st, t in entries if len(t) == 4]  # land, water/rock, level, repel
+    if len(full) != 1:
+        raise ValueError("wild: could not identify the land/water generation function.")
+    try_generate, (land, water, level, repel) = full[0]
+    # Fishing: two calls (slot, level); its slot function sits between the
+    # water and level functions, unlike the Feebas/outbreak paths.
+    fishing = [(st, t) for st, t in entries
+               if len(t) == 2 and t[1] == level and water < t[0] < level]
+    if len(fishing) != 1:
+        raise ValueError("wild: could not identify the fishing generation function.")
+    fishing_start, (fish_index, _) = fishing[0]
+    return WildSites(try_generate, fishing_start, generate, land, water, fish_index, level, repel,
+                     random_target, umod, enemy_party, nature_fn, unown_branch)
 
 
 def _displaced(data: bytearray, start: int, length: int) -> bytes:
@@ -2661,10 +2682,11 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.hw(0x2802); a.b_cond(COND_EQ, "count")                     # rocks: 5 slots
     a.b("ns_done")
     a.label("count")
-    a.hw(0x9800, 0x6840, 0x3002)                           # r0 = &info->wildPokemon[0].species
-    a.label("unown_scan")
-    a.hw(0x8802, 0x2AC9); a.b_cond(COND_EQ, "ns_done")
-    a.hw(0x3004, 0x3901); a.b_cond(COND_NE, "unown_scan")
+    if wild.unown_branch:
+        a.hw(0x9800, 0x6840, 0x3002)                       # r0 = &info->wildPokemon[0].species
+        a.label("unown_scan")
+        a.hw(0x8802, 0x2AC9); a.b_cond(COND_EQ, "ns_done")
+        a.hw(0x3004, 0x3901); a.b_cond(COND_NE, "unown_scan")
     a.hw(0x2500)                                           # movs r5,#0
     a.label("ns_done")
     a.hw(0x9507)                                           # str r5,[sp,#28]
@@ -2754,7 +2776,8 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     call("repel", wild.repel)
     a.hw(0x0600, 0x2800); a.b_cond(COND_EQ, "skip")        # blocked by repel
     a.label("no_repel")
-    a.hw(0x8868, 0x28C9); a.b_cond(COND_EQ, "skip")        # ldrh r0,[r5,#2]; Unown?
+    if wild.unown_branch:
+        a.hw(0x8868, 0x28C9); a.b_cond(COND_EQ, "skip")    # ldrh r0,[r5,#2]; Unown?
     a.ldr_lit(1, "rng", pid.rng_value)
     a.hw(0x6808)                                           # ldr r0,[r1] (state after slot and level)
     a.ldr_lit(2, "mul", LCG_MULTIPLIER)
@@ -2779,9 +2802,21 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
         a.label(label)
 
     a.label("nature")
-    a.hw(0x4350, 0x18C0, 0x0C01)                           # step; r1 = Random() value
-    mod25_r1()
-    a.hw(0x1C0E)                                           # r6 = nature
+    if wild.nature_fn is None:
+        a.hw(0x4350, 0x18C0, 0x0C01)                       # step; r1 = Random() value
+        mod25_r1()
+        a.hw(0x1C0E)                                       # r6 = nature
+    else:
+        # Ruby/Sapphire: call the game's PickWildMonNature on the real state,
+        # so Safari Zone PokeBlock rolls are reproduced exactly.
+        a.ldr_lit(1, "rng", pid.rng_value)
+        a.hw(0x6008)                                       # gRngValue = state
+        call("nature", wild.nature_fn)
+        a.hw(0x0600, 0x0E06)                               # r6 = nature & 0xFF
+        a.ldr_lit(1, "rng", pid.rng_value)
+        a.hw(0x6808)                                       # state = gRngValue
+        a.ldr_lit(2, "mul", LCG_MULTIPLIER)
+        a.ldr_lit(3, "inc", LCG_INCREMENT)
     a.label("pid")
     a.hw(0x4350, 0x18C0, 0x0C04)                           # step; r4 = PID low
     a.hw(0x4350, 0x18C0, 0x0C05)                           # step; r5 = PID high
@@ -2818,7 +2853,8 @@ def patch_wild(data: bytearray, spec: RomSpec, plan: OddsPlan, pid: PidLoopSite)
     data[wild.fishing:wild.fishing + len(fish_patch)] = fish_patch
     return [
         f"0x{wild.try_generate:06X}/0x{wild.fishing:06X}: TryGenerateWildMon / GenerateFishingEncounter "
-        f"-> wild hook at 0x{cave:06X} ({len(code)} bytes; up to {plan.reroll_attempts} attempts)",
+        f"-> wild hook at 0x{cave:06X} ({len(code)} bytes; up to {plan.reroll_attempts} attempts"
+        f"{'; nature via PickWildMonNature' if wild.nature_fn else ''})",
     ]
 
 
