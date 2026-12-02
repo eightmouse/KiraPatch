@@ -111,6 +111,14 @@ starters (Torchic, Mudkip) shiny, legal, Method 1; 8 wild Pokemon from Route
 101 grass, all shiny and legal (3 Method 1, 5 Method 4). No unpatched Ruby
 baseline yet.
 
+These results also stand for Sapphire. Every function the hooks touch or
+call (`CreateMon` through `CreateMonWithNature`, `Random`, the
+`wild_encounter.c` functions, `VarGet`) has the same instructions in Ruby and
+Sapphire; the only byte differences are pointers to game data and `BL`
+offsets to functions placed a few bytes apart. The hooks resolve to the same
+addresses and the emitted hook code is identical apart from its own
+location, and the Sapphire CPU sweeps run Sapphire's own code.
+
 Method 2 and 4 come from the VBlank `Random()` call landing between the PID
 and the IVs, which in FireRed are tens of thousands of instructions apart.
 The unpatched game shows the same mix, as expected from a hook that replays
@@ -120,7 +128,7 @@ the encounter at vanilla's point in the frame. The samples are small.
 
 - Emerald (Synchronize, Cute Charm, Static, Magnet Pull and level-boosting
   abilities add rolls).
-- An unpatched Ruby baseline for the Method 1/2/4 mix, and a Sapphire save.
+- An unpatched Ruby baseline for the Method 1/2/4 mix.
 - Unown in the Tanoby chambers; Feebas and mass outbreaks.
 - Rock Smash and Sweet Scent go through `TryGenerateWildMon` and are covered
   by the same hook, but have no dedicated sweep.
