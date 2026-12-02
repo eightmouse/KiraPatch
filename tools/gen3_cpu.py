@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Run retail Gen 3 Pokemon generation code directly on a CPU emulator.
+
+Instead of playing the game, this loads a ROM into Unicorn, sets up the
+little bit of RAM that CreateMon reads (RNG state and the trainer ID in
+the save block), calls CreateMon at its real ROM address and reads the
+100-byte Pokemon it writes back.
+
+This is a CPU, not a GBA: no VBlank, no BIOS, no timing. It is meant for
+checking what the generation code does for a given RNG seed, across many
+seeds, quickly and deterministically.
+
+Requires the pinned `unicorn` package (see requirements-tooling.txt).
+"""
+from __future__ import annotations
+
+import struct
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+
+from unicorn import UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB, Uc, UcError
+from unicorn.arm_const import (
+    UC_ARM_REG_LR,
+    UC_ARM_REG_R0,
+    UC_ARM_REG_R1,
+    UC_ARM_REG_R2,
+    UC_ARM_REG_PC,
+    UC_ARM_REG_R3,
+    UC_ARM_REG_SP,
+)
+
+from extract_gen3_party_from_state import decrypt_gen3_box_data
+
+ROM_BASE = 0x08000000
+EWRAM_BASE = 0x02000000
+EWRAM_SIZE = 0x40000
+IWRAM_BASE = 0x03000000
+IWRAM_SIZE = 0x8000
+IO_BASE = 0x04000000
+IO_SIZE = 0x1000
+
+STACK_TOP = 0x03007F00
+RETURN_SENTINEL = 0x03007FF0  # never executed: emulation stops when PC reaches it
+MON_BUFFER = 0x0203F000       # scratch EWRAM for the generated Pokemon
+SAVEBLOCK2_BUFFER = 0x0203E000  # scratch EWRAM used as the save block 2 target
+SAVEBLOCK1_BUFFER = 0x02030000  # scratch EWRAM used as the save block 1 target (zeroed)
+
+PARTY_MON_SIZE = 100
+USE_RANDOM_IVS = 32
+OT_ID_PLAYER_ID = 0
+
+LCG_MUL = 0x41C64E6D
+LCG_ADD = 0x6073
+MASK32 = 0xFFFFFFFF
+
+
+def lcg_next(state: int) -> int:
+    return (state * LCG_MUL + LCG_ADD) & MASK32
+
+
+@dataclass(frozen=True)
+class GameSymbols:
+    """Addresses for one ROM revision. All are checked against the ROM on load."""
+    name: str
+    crc32: int
+    create_mon: int
+    create_box_mon: int
+    random: int
+    rng_value: int           # gRngValue (IWRAM)
+    save_block2_ptr: int | None  # gSaveBlock2Ptr (FRLG/E); None where save block 2 is static
+    save_block2_static: int | None = None  # gSaveBlock2 (RS)
+    save_block1_ptr: int | None = None  # gSaveBlock1Ptr (FRLG/E): met location lookup reads it
+    trainer_id_offset: int = 0x0A
+
+
+# Derived from the ROM bytes and cross-checked against the pret decomp layout:
+# CreateMon calls CreateBoxMon; CreateBoxMon calls Random twice for the PID;
+# Random's literal pool holds gRngValue and the LCG constants; the
+# OT_ID_PLAYER_ID branch loads gSaveBlock2Ptr and reads playerTrainerId at +0xA.
+SYMBOLS: dict[int, GameSymbols] = {
+    0xDD88761C: GameSymbols(
+        name='firered_rev0',
+        crc32=0xDD88761C,
+        create_mon=0x0803DA54,
+        create_box_mon=0x0803DAC4,
+        random=0x08044EC8,
+        rng_value=0x03005000,
+        save_block2_ptr=0x0300500C,
+        save_block1_ptr=0x03005008,
+    ),
+}
+
+
+@dataclass(frozen=True)
+class GeneratedMon:
+    raw: bytes            # 100-byte encrypted party struct as the game wrote it
+    pid: int
+    otid: int
+    species: int
+    iv_word: int          # ivs/egg/ability word from the misc substructure
+    checksum_valid: bool
+    rng_after: int
+    instructions: int | None
+
+    @property
+    def tid(self) -> int:
+        return self.otid & 0xFFFF
+
+    @property
+    def sid(self) -> int:
+        return self.otid >> 16
+
+    @property
+    def shiny_value(self) -> int:
+        return (self.pid >> 16) ^ (self.pid & 0xFFFF) ^ self.tid ^ self.sid
+
+    @property
+    def is_shiny(self) -> bool:
+        return self.shiny_value < 8
+
+    @property
+    def ivs30(self) -> int:
+        return self.iv_word & 0x3FFFFFFF
+
+
+def _thumb_bl_target(rom: bytes, offset: int) -> int:
+    hi, lo = struct.unpack_from('<HH', rom, offset)
+    if (hi & 0xF800) != 0xF000 or (lo & 0xF800) != 0xF800:
+        raise ValueError(f'no Thumb BL at ROM offset 0x{offset:06X}')
+    delta = ((hi & 0x7FF) << 12) | ((lo & 0x7FF) << 1)
+    if delta & 0x400000:
+        delta -= 0x800000
+    return ROM_BASE + offset + 4 + delta
+
+
+def verify_symbols(rom: bytes, sym: GameSymbols) -> None:
+    """Fail loudly if the address table does not match this ROM."""
+    crc = zlib.crc32(rom) & MASK32
+    if crc != sym.crc32:
+        raise ValueError(f'ROM CRC32 0x{crc:08X} does not match {sym.name} (0x{sym.crc32:08X})')
+
+    def u32(addr: int) -> int:
+        return struct.unpack_from('<I', rom, addr - ROM_BASE)[0]
+
+    # Random: ldr r2,=gRngValue; ldr r1,[r2]; ldr r0,=MUL; mul; ldr r1,=ADD; add; str; lsr #16; bx lr
+    r = sym.random - ROM_BASE
+    pool = (sym.random + 4 + 0x10) & ~3
+    if u32(pool) != sym.rng_value or u32(pool + 4) != LCG_MUL or u32(pool + 8) != LCG_ADD:
+        raise ValueError(f'{sym.name}: Random at 0x{sym.random:08X} does not reference gRngValue/LCG as expected')
+    if struct.unpack_from('<H', rom, r + 0x10)[0] != 0x4770:
+        raise ValueError(f'{sym.name}: Random does not end in bx lr where expected')
+
+    # CreateMon must call CreateBoxMon; CreateBoxMon must call Random.
+    cm = sym.create_mon - ROM_BASE
+    if not any(_safe_bl(rom, cm + i) == sym.create_box_mon for i in range(0, 0x80, 2)):
+        raise ValueError(f'{sym.name}: CreateMon does not call CreateBoxMon')
+    cbm = sym.create_box_mon - ROM_BASE
+    if not any(_safe_bl(rom, cbm + i) == sym.random for i in range(0, 0x80, 2)):
+        raise ValueError(f'{sym.name}: CreateBoxMon does not call Random')
+
+
+def _safe_bl(rom: bytes, offset: int) -> int | None:
+    try:
+        return _thumb_bl_target(rom, offset)
+    except ValueError:
+        return None
+
+
+class Gen3Cpu:
+    """One emulator instance holding one ROM. Reuse it across many calls."""
+
+    def __init__(self, rom_path: Path | str, symbols: GameSymbols | None = None, *, verify: bool = True):
+        rom = Path(rom_path).read_bytes()
+        crc = zlib.crc32(rom) & MASK32
+        self.sym = symbols or SYMBOLS.get(crc)
+        if self.sym is None:
+            raise ValueError(f'no symbol table for ROM CRC32 0x{crc:08X}')
+        if verify:
+            verify_symbols(rom, self.sym)
+        self.rom = rom
+
+        uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        uc.mem_map(ROM_BASE, 0x02000000)  # ROM + mirrors window, read/exec
+        uc.mem_write(ROM_BASE, rom)
+        uc.mem_map(EWRAM_BASE, EWRAM_SIZE)
+        uc.mem_map(IWRAM_BASE, IWRAM_SIZE)
+        uc.mem_map(IO_BASE, IO_SIZE)
+        self.uc = uc
+        self._ewram_clean = bytes(EWRAM_SIZE)
+        self._iwram_clean = bytes(IWRAM_SIZE)
+
+    # -- memory helpers -------------------------------------------------
+    def read(self, addr: int, size: int) -> bytes:
+        return bytes(self.uc.mem_read(addr, size))
+
+    def write(self, addr: int, data: bytes) -> None:
+        self.uc.mem_write(addr, data)
+
+    def read_u32(self, addr: int) -> int:
+        return struct.unpack('<I', self.read(addr, 4))[0]
+
+    def write_u32(self, addr: int, value: int) -> None:
+        self.write(addr, struct.pack('<I', value & MASK32))
+
+    def reset_ram(self) -> None:
+        self.write(EWRAM_BASE, self._ewram_clean)
+        self.write(IWRAM_BASE, self._iwram_clean)
+
+    def set_trainer_id(self, tid: int, sid: int) -> None:
+        if self.sym.save_block1_ptr is not None:
+            self.write_u32(self.sym.save_block1_ptr, SAVEBLOCK1_BUFFER)
+        otid = struct.pack('<HH', tid & 0xFFFF, sid & 0xFFFF)
+        if self.sym.save_block2_ptr is not None:
+            self.write_u32(self.sym.save_block2_ptr, SAVEBLOCK2_BUFFER)
+            base = SAVEBLOCK2_BUFFER
+        else:
+            base = self.sym.save_block2_static
+        self.write(base + self.sym.trainer_id_offset, otid)
+
+    # -- calls ------------------------------------------------------------
+    def call(self, func: int, args: list[int], *, count_instructions: bool = False,
+             max_instructions: int = 50_000_000) -> int | None:
+        """Call a Thumb function with AAPCS args; return instruction count if requested."""
+        uc = self.uc
+        sp = STACK_TOP
+        stack_args = args[4:]
+        if stack_args:
+            sp -= 4 * len(stack_args)
+            for i, value in enumerate(stack_args):
+                self.write_u32(sp + 4 * i, value)
+        regs = (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)
+        for reg, value in zip(regs, args[:4]):
+            uc.reg_write(reg, value & MASK32)
+        uc.reg_write(UC_ARM_REG_SP, sp)
+        uc.reg_write(UC_ARM_REG_LR, RETURN_SENTINEL | 1)
+
+        counter = [0]
+        hook = None
+        if count_instructions:
+            def on_code(_uc, _addr, _size, _data):
+                counter[0] += 1
+            hook = uc.hook_add(UC_HOOK_CODE, on_code)
+        try:
+            uc.emu_start(func | 1, RETURN_SENTINEL, count=max_instructions)
+        except UcError as exc:
+            raise RuntimeError(f'emulation fault calling 0x{func:08X}: {exc}') from exc
+        finally:
+            if hook is not None:
+                uc.hook_del(hook)
+        pc = uc.reg_read(UC_ARM_REG_PC) & ~1
+        if pc != RETURN_SENTINEL:
+            raise RuntimeError(f'call to 0x{func:08X} did not return (stopped at 0x{pc:08X})')
+        return counter[0] if count_instructions else None
+
+    def create_mon(self, *, seed: int, species: int, level: int, tid: int, sid: int,
+                   fixed_iv: int = USE_RANDOM_IVS, has_fixed_personality: bool = False,
+                   fixed_personality: int = 0, ot_id_type: int = OT_ID_PLAYER_ID,
+                   fixed_ot_id: int = 0, count_instructions: bool = False) -> GeneratedMon:
+        """CreateMon(mon, species, level, fixedIV, hasFixedPersonality, fixedPersonality, otIdType, fixedOtId)."""
+        self.reset_ram()
+        self.set_trainer_id(tid, sid)
+        self.write_u32(self.sym.rng_value, seed)
+        n = self.call(self.sym.create_mon, [
+            MON_BUFFER, species, level, fixed_iv,
+            int(has_fixed_personality), fixed_personality, ot_id_type, fixed_ot_id,
+        ], count_instructions=count_instructions)
+        raw = self.read(MON_BUFFER, PARTY_MON_SIZE)
+        pid, otid = struct.unpack_from('<II', raw)
+        decrypted = decrypt_gen3_box_data(raw)
+        if decrypted is None:
+            species_out, iv_word, ok = 0, 0, False
+        else:
+            species_out = struct.unpack_from('<H', decrypted, 0)[0]
+            iv_word = struct.unpack_from('<I', decrypted, 40)[0]
+            ok = True
+        return GeneratedMon(raw, pid, otid, species_out, iv_word, ok,
+                            self.read_u32(self.sym.rng_value), n)
+
+
+# -- pure-Python reference model --------------------------------------------
+
+@dataclass(frozen=True)
+class Method1Expectation:
+    pid: int
+    ivs30: int
+    rng_after: int
+
+
+def method1_from_seed(seed: int) -> Method1Expectation:
+    """Vanilla Method 1: PID low, PID high, IV1, IV2 from four consecutive Random() calls."""
+    s1 = lcg_next(seed)
+    s2 = lcg_next(s1)
+    s3 = lcg_next(s2)
+    s4 = lcg_next(s3)
+    pid = (s1 >> 16) | ((s2 >> 16) << 16)
+    ivs30 = ((s3 >> 16) & 0x7FFF) | (((s4 >> 16) & 0x7FFF) << 15)
+    return Method1Expectation(pid, ivs30, s4)
