@@ -191,11 +191,11 @@ full legality. Tool failures remain distinct from failed game cases. A passing
 case is still `signoff_eligible: false`: complete release coverage, build/ROM
 provenance, odds and performance are separate requirements.
 
-`starter_odds_audit.py` remains diagnostic only. It now requires
-`--tooling-ready` and `--pkhex-runtime` before any emulator launch. Its optional
-legality checks use Core directly and stop on infrastructure errors. The old
-`pkhex_check.py` GUI command is retired and returns an error without launching
-PKHeX. Legacy GUI functions remain for reference, not approved evidence.
+The old window-automation harness (`starter_odds_audit.py`, `starter_capture.py`,
+`gui_harness.py`, the GUI `pkhex_check.py` and related probes) has been removed.
+Generation code is now checked directly with the CPU harness (`tools/gen3_cpu.py`,
+`tools/cpu_sweep.py`); real gameplay checks use saved games with
+`extract_gen3_party_from_save.py` and the headless PKHeX checker.
 
 ## Baseline Limits
 
