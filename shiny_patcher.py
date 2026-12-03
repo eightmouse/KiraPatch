@@ -726,6 +726,26 @@ SCANLINES_PER_FRAME = 228
 # If the search drifts more than this many scanlines from where the hook
 # started, wait for that scanline again before committing (see below).
 PIDLOOP_PHASE_TOLERANCE = 8
+# Never wait for the scanline forever: an interrupt handler (Emerald's VBlank
+# sound mixing, for one) can cover the same scanlines every frame, so the main
+# code might never see an exact value. Stop anywhere in the tolerance window, and
+# after this many checks (a few frames) regardless.
+PHASE_WAIT_LIMIT = 0x10000
+
+
+def _emit_phase_wait(a: "ThumbAsm", prefix: str, target_reg: int) -> None:
+    """Wait until REG_VCOUNT is at most PIDLOOP_PHASE_TOLERANCE lines past the
+    target scanline (in r<target_reg>), or PHASE_WAIT_LIMIT checks have passed.
+    Expects r1 = &REG_VCOUNT; clobbers r2 and r7."""
+    a.ldr_lit(7, f"{prefix}limit", PHASE_WAIT_LIMIT)
+    a.label(f"{prefix}wait")
+    a.hw(0x880A, 0x1A00 | (target_reg << 6) | (2 << 3) | 2)  # ldrh r2,[r1]; subs r2,r2,target
+    a.b_cond(COND_PL, f"{prefix}ahead")
+    a.hw(0x3200 | SCANLINES_PER_FRAME)                     # adds r2,#228
+    a.label(f"{prefix}ahead")
+    a.hw(0x2A00 | PIDLOOP_PHASE_TOLERANCE); a.b_cond(COND_LS, f"{prefix}done")
+    a.hw(0x3F01); a.b_cond(COND_NE, f"{prefix}wait")       # subs r7,#1
+    a.label(f"{prefix}done")
 
 
 @dataclass(frozen=True)
@@ -886,16 +906,7 @@ def build_pidloop_hook(cave_offset: int, site: PidLoopSite, attempts: int) -> by
     a.label("found")
     a.ldr_lit(1, "vcount", REG_VCOUNT_ADDR)
     a.hw(0x9B00)                                  # ldr r3,[sp] (start scanline)
-    a.hw(0x880A)                                  # ldrh r2,[r1]
-    a.hw(0x1AD2)                                  # subs r2,r2,r3
-    a.b_cond(COND_PL, "drift")
-    a.hw(0x3200 | SCANLINES_PER_FRAME)            # adds r2,#228 (wrap)
-    a.label("drift")
-    a.hw(0x2A00 | PIDLOOP_PHASE_TOLERANCE)        # cmp r2,#tolerance
-    a.b_cond(COND_LS, "commit")
-    a.label("wait")
-    a.hw(0x880A, 0x429A)                          # ldrh r2,[r1]; cmp r2,r3
-    a.b_cond(COND_NE, "wait")
+    _emit_phase_wait(a, "pl_", 3)
     a.label("commit")
     a.ldr_lit(1, "rng", site.rng_value)
     a.hw(0x6008)                                  # str r0,[r1] (gRngValue = state after the pair)
@@ -1934,13 +1945,8 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.hw(0x980A, 0x2800); a.b_cond(COND_NE, "store")       # a retry runs right away
     # Restore vanilla's frame phase, then gRngValue = r6.
     a.ldr_lit(1, "vcount", REG_VCOUNT_ADDR)
-    a.hw(0x9B05, 0x880A, 0x1AD2)                           # ldr r3,[sp,#20]; ldrh r2,[r1]; subs r2,r2,r3
-    a.b_cond(COND_PL, "drift")
-    a.hw(0x3200 | SCANLINES_PER_FRAME)                     # adds r2,#228
-    a.label("drift")
-    a.hw(0x2A00 | PIDLOOP_PHASE_TOLERANCE); a.b_cond(COND_LS, "store")
-    a.label("wait")
-    a.hw(0x880A, 0x429A); a.b_cond(COND_NE, "wait")        # ldrh r2,[r1]; cmp r2,r3
+    a.hw(0x9B05)                                           # ldr r3,[sp,#20] (start scanline)
+    _emit_phase_wait(a, "wild_", 3)
     a.label("store")
     a.ldr_lit(1, "rng", pid.rng_value)
     a.hw(0x600E, 0x1C28)                                   # str r6,[r1]; return r5
@@ -2224,13 +2230,7 @@ def _emit_tid_sid(a: "ThumbAsm", pid: PidLoopSite) -> None:
 def _emit_phase_commit(a: "ThumbAsm", pid: PidLoopSite) -> None:
     """Wait for the start scanline (r5) if the search drifted, then gRngValue = r6."""
     a.ldr_lit(1, "vcount", REG_VCOUNT_ADDR)
-    a.hw(0x880A, 0x1B52)                                   # ldrh r2,[r1]; subs r2,r2,r5
-    a.b_cond(COND_PL, "egg_drift")
-    a.hw(0x3200 | SCANLINES_PER_FRAME)                     # adds r2,#228
-    a.label("egg_drift")
-    a.hw(0x2A00 | PIDLOOP_PHASE_TOLERANCE); a.b_cond(COND_LS, "egg_store")
-    a.label("egg_wait")
-    a.hw(0x880A, 0x42AA); a.b_cond(COND_NE, "egg_wait")    # ldrh r2,[r1]; cmp r2,r5
+    _emit_phase_wait(a, "egg_", 5)
     a.label("egg_store")
     a.ldr_lit(1, "rng", pid.rng_value)
     a.hw(0x600E)                                           # str r6,[r1]
