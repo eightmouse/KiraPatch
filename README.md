@@ -98,7 +98,7 @@ Running it with no ROM path also starts guided mode.
 ### Arguments
 - `input_rom`: source `.gba` ROM path
 - `--odds N`: shiny rate as `1 in N`, from `1` to `8192`
-- `--mode`: `auto` (default). `pidloop`, `canonical` and `reroll` are other names for it. `legacy`/`native` is the old threshold patch, which isn't recommended: it only changes the game's own shiny check, so most of its "shinies" look shiny only inside that ROM. PKHeX, other games and save editors see them as normal Pokemon.
+- `--mode`: `auto` (default). `pidloop`, `canonical` and `reroll` are other names for it. The old `legacy`/`native` threshold mode has been removed: it only changed the game's own shiny check, so its extra "shinies" looked shiny only inside that ROM, while PKHeX, other games and save editors saw normal Pokemon.
 - `--output PATH`: optional output ROM path (default `<input_stem>.shiny_1inN.gba`)
 - `--overwrite-output`: allow replacing an existing output file
 - `--guided`: interactive wizard

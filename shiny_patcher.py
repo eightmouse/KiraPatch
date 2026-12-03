@@ -213,7 +213,6 @@ def reroll_supported(spec: RomSpec) -> bool:
 
 BASE_SHINY_NUMERATOR = 65536
 BASE_THRESHOLD = 8
-MAX_NATIVE_THRESHOLD = 255
 # A Method 1 attempt costs a few dozen instructions, so the cap can be high:
 # 65536 attempts miss a shiny only ~0.03% of the time.
 PIDLOOP_MAX_ATTEMPTS = 65536
@@ -301,13 +300,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=("auto", "pidloop", "canonical", "reroll", "legacy", "native"),
+        choices=("auto", "pidloop", "canonical", "reroll"),
         default="auto",
         help=(
             "auto (default): real shinies that match what the unpatched game can produce, "
-            "for starters, gifts, statics, legendaries and wild encounters. pidloop, "
-            "canonical and reroll are other names for auto. legacy/native: the old "
-            "visual threshold patch; not recommended, PKHeX flags most of its shinies."
+            "in every way the games create a Pokemon. pidloop, canonical and reroll are "
+            "other names for it."
         ),
     )
     parser.add_argument(
@@ -340,36 +338,6 @@ def crc32_of_file(path: Path) -> int:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             crc = binascii.crc32(chunk, crc)
     return crc & 0xFFFFFFFF
-
-
-def threshold_from_one_in_n(denominator: int) -> int:
-    if denominator <= 0:
-        raise ValueError("--odds must be a positive integer.")
-    # Base game is threshold 8 => 1/8192. We round to closest representable threshold.
-    threshold = round(BASE_SHINY_NUMERATOR / denominator)
-    return max(1, min(MAX_NATIVE_THRESHOLD, threshold))
-
-
-def native_limit_one_in() -> float:
-    return BASE_SHINY_NUMERATOR / MAX_NATIVE_THRESHOLD
-
-
-def build_native_plan(odds: int) -> OddsPlan:
-    threshold = threshold_from_one_in_n(odds)
-    if round(BASE_SHINY_NUMERATOR / odds) > MAX_NATIVE_THRESHOLD:
-        limit = native_limit_one_in()
-        raise ValueError(
-            f"--mode native cannot represent 1/{odds}. "
-            f"Lowest native denominator is about 1/{limit:.2f}."
-        )
-    return OddsPlan(
-        requested_odds=odds,
-        requested_mode="native",
-        applied_mode="native",
-        threshold=threshold,
-        effective_bits=16,
-        effective_one_in=BASE_SHINY_NUMERATOR / threshold,
-    )
 
 
 def build_reroll_plan(
@@ -423,16 +391,9 @@ REROLL_MODES = {"auto", "pidloop", "canonical", "reroll"}  # canonical/reroll: 2
 
 
 def build_odds_plan(odds: int, mode: str) -> OddsPlan:
-    if mode not in REROLL_MODES | {"legacy", "native"}:
-        raise ValueError(f"Unsupported mode: {mode}")
-    if mode in REROLL_MODES:
-        return build_reroll_plan(odds, mode)
-    legacy_mode = "native" if mode == "legacy" else mode
-    if odds <= 0:
-        raise ValueError("--odds must be a positive integer.")
-    if legacy_mode == "native":
-        return build_native_plan(odds)
-    raise ValueError(f"Unsupported legacy mode: {mode}")
+    if mode not in REROLL_MODES:
+        raise ValueError(f"Unsupported mode: {mode} (the old legacy/native threshold mode was removed in 3.1.1)")
+    return build_reroll_plan(odds, mode)
 
 
 def read_halfword(data: bytearray, offset: int) -> int:
@@ -2351,55 +2312,10 @@ def patch_eggs(data: bytearray, spec: RomSpec, plan: OddsPlan, pid: PidLoopSite)
             f"({len(code)} bytes; up to {plan.reroll_attempts} attempts)"]
 
 
-def detect_site_format(data: bytearray, site: PatchSite) -> str:
-    if site.offset >= len(data):
-        raise ValueError(f"Offset 0x{site.offset:06X} is outside ROM size.")
-
-    one = data[site.offset]
-    if one == site.default_value:
-        return "u8"
-
-    if site.offset + 1 < len(data):
-        two = int.from_bytes(data[site.offset : site.offset + 2], "little")
-        if two == site.default_value:
-            return "u16"
-
-    raise ValueError(
-        f"Validation failed at 0x{site.offset:06X}: expected vanilla value "
-        f"{site.default_value} (u8/u16), found byte=0x{one:02X}."
-    )
-
-
-def patch_data_legacy(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[str]:
-    threshold = plan.threshold
-    if threshold < 1 or threshold > MAX_NATIVE_THRESHOLD:
-        raise ValueError("Internal error: threshold must be in range 1..255.")
-
-    minus_one = max(0, threshold - 1)
-    changes: list[str] = []
-
-    for site in spec.patch_sites:
-        new_value = threshold if site.kind == "odds" else minus_one
-        fmt = detect_site_format(data, site)
-
-        if fmt == "u8":
-            old = data[site.offset]
-            data[site.offset] = new_value
-        else:
-            old = int.from_bytes(data[site.offset : site.offset + 2], "little")
-            data[site.offset : site.offset + 2] = new_value.to_bytes(2, "little")
-
-        changes.append(
-            f"0x{site.offset:06X}: {old} -> {new_value} ({site.kind}, {fmt})"
-        )
-
-    return changes
-
-
 def patch_data(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[str]:
-    if plan.applied_mode == "pidloop":
-        return patch_data_pidloop(data, spec, plan)
-    return patch_data_legacy(data, spec, plan)
+    if plan.applied_mode != "pidloop":
+        raise ValueError(f"Unsupported patch mode: {plan.applied_mode}")
+    return patch_data_pidloop(data, spec, plan)
 
 
 def default_output_path(input_path: Path, odds_denominator: int) -> Path:
@@ -2534,15 +2450,9 @@ def patch_rom(
     print("Patch summary:")
     print(f"  Requested odds: 1/{odds}")
     print(f"  Mode: {mode}")
-    if plan.applied_mode != "pidloop":
-        print(f"  Applied threshold: {plan.threshold} (base game is {BASE_THRESHOLD})")
-        print(f"  Effective shiny bits: {plan.effective_bits}")
     print(f"  Effective odds: ~1/{plan.effective_one_in:.3f}")
-    if plan.applied_mode == "pidloop":
-        print(f"  Attempts per Pokemon: up to {plan.reroll_attempts}")
-        print("  Compatibility: every Pokemon is one the unpatched game can produce.")
-    elif not (plan.effective_bits == 16 and plan.threshold == BASE_THRESHOLD):
-        print("  Compatibility: non-vanilla shiny logic; PKHeX will only flag PID-valid shinies.")
+    print(f"  Attempts per Pokemon: up to {plan.reroll_attempts}")
+    print("  Compatibility: every Pokemon is one the unpatched game can produce.")
     print(f"  Output ROM: {output_path}")
     print(f"  Output CRC32: 0x{new_crc:08X}")
     print("")
