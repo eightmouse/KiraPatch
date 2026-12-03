@@ -8,11 +8,8 @@
 
 Higher shiny odds for Gen 3 Pokemon games, with real shinies that match what the game itself can produce.
 
-> [!WARNING]
-> **An updated patcher (3.1.0) arrives later today.** In 3.0.0, wild shiny odds are lower than the setting you pick and come in streaks, with long dry spells in between. Every shiny it makes is still a real, legal one, and starters, gifts and legendaries work as intended. When 3.1.0 is out, re-patch from your clean ROM; your saves carry over. See [Coming in the Next Release](#coming-in-the-next-release).
-
 > [!NOTE]
-> **3.0.0** is a full rework. Starters, gifts, statics, legendaries and wild encounters in all five games, odds all the way down to `1/1`, no freezes, and every shiny checked so far is legal in PKHeX. Coming from 2.0.0? See [Upgrading from 2.0.0](#upgrading-from-200).
+> **3.1.0** fixes wild shiny odds (in 3.0.0 they were lower than the setting and came in streaks) and now covers every way the games create a Pokemon: mass outbreaks, Feebas, Tanoby Unown and daycare eggs too. Coming from 3.0.0? Re-patch from your clean ROM; see [What's New in 3.1.0](#whats-new-in-310).
 
 ## Disclaimer
 KiraPatch is for educational and archival use.
@@ -48,6 +45,8 @@ On legality, here is what has been tested:
 | Over a million generated Pokemon across all five games, compared with the unpatched game | Every one matches what the unpatched game produces from the corresponding random state |
 | Real playthroughs on FireRed, LeafGreen, Ruby and Emerald, checked with PKHeX (including 26.10.18) | Every shiny starter and wild Pokemon legal |
 | Wild Pokemon caught on unpatched FireRed, Sapphire and Emerald | Same mix of PID types (Method 1/2/4) as the patched games |
+| Wild shiny rate on a real emulator (mGBA), FireRed, Ruby and Emerald | Matches the setting: about 50% at 1/2, about 1 in 64 at 1/64 |
+| Shiny outbreak Pokemon, Feebas and Tanoby Unown, checked with PKHeX | All legal |
 
 One known difference: the bytes after a nickname's end marker are leftover stack contents. They vary in the unpatched game too, and can differ after patching. Everything else matches.
 
@@ -64,23 +63,17 @@ Any odds from `1/1` to `1/8192` (the base game) work, without freezes.
 
 In Emerald, a Cute Charm, Static, Magnet Pull, Keen Eye or Intimidate lead (or an active repel, or the Safari Zone) takes the exact path through the game's own code. That's about a quarter of a second per wild encounter at `1/64`, and noticeably longer at very low odds.
 
-## What Stays at Normal Odds
-In 3.0.0, these use their own code paths and aren't boosted yet. All of them are boosted in the next release (see below):
-- Daycare eggs (gift eggs like Togepi and Wynaut are already boosted)
-- Unown in the Tanoby Ruins (FireRed/LeafGreen)
-- Feebas and mass outbreaks (Ruby/Sapphire/Emerald)
+## What's New in 3.1.0
+- **Fixed: wild shiny odds.** In 3.0.0 they were lower than the setting you picked and came in streaks with long dry spells. Two causes: encounters close together searched mostly the same stretch of the game's random numbers, and the game's once-a-frame interrupt could spoil a shiny the patch had found. Both are fixed and measured on a real emulator: 1/2 gives about 50% and 1/64 about 1 in 64 in FireRed, Ruby and Emerald. Shinies from 3.0.0 were always legal, and starters, gifts and legendaries were never affected.
+- **Mass outbreaks** (Ruby/Sapphire/Emerald, the TV outbreaks like Seedot and Skitty), with ability leads and repels.
+- **Feebas** on Route 119 (Ruby/Sapphire/Emerald), with any lead. How often you hook Feebas versus Carvanha is unchanged.
+- **Unown in the Tanoby Ruins** (FireRed/LeafGreen), every letter in every chamber.
+- **Daycare eggs** in all five games, Emerald's Everstone breeding included. The egg's shininess is decided when you take it from the Day Care Man (in Emerald, when the egg appears), and it hatches shiny.
+- **Patcher window:** a "Report a bug" link that opens a pre-filled GitHub issue, a clear message for ROMs that are already patched, and fixes for the stuck drop highlight, Escape in the odds box and a rare stuck "Patching…".
 
-## Coming in the Next Release
-Already done and tested in the repo, but not in the 3.0.0 download yet:
-- **Fix: wild shiny odds in 3.0.0 were lower than the setting, and streaky.** Two causes: encounters close together searched mostly the same stretch of the game's random numbers (so shinies came in streaks with long droughts in between), and the game's once-a-frame interrupt could spoil a shiny the patch had found. Both are fixed and checked on a real emulator: 1/2 gives 50%, 1/64 gives about 1 in 64. Starters, gifts, legendaries and roamers were fine. Re-patch from your clean ROM when 3.1.0 is out.
-- **Mass outbreaks** (Ruby/Sapphire/Emerald, the TV outbreaks like Seedot and Skitty) get boosted odds too, including with ability leads and repels. Shiny outbreak Pokemon check out legal in PKHeX.
-- **Feebas** (Route 119) gets boosted odds too, in all three Hoenn games, with any lead. The patch doesn't change how often you hook Feebas versus Carvanha; it only makes whatever you hook more likely to be shiny. Shiny Feebas check out legal in PKHeX.
-- **Unown in the Tanoby Ruins** (FireRed/LeafGreen) get boosted odds too, every letter in every chamber. Shiny Unown check out legal in PKHeX.
-- **Daycare eggs** in all five games, including Emerald's Everstone breeding. The egg is shiny when you pick it up from the Day Care Man (Emerald decides it a bit earlier, when the egg appears), and it hatches shiny.
-- Gift eggs and roamers are now verified as well (they were already boosted in 3.0.0).
-- **Patcher window:** a "Report a bug" link that opens a pre-filled GitHub issue; a ROM that's already patched says so; the drop highlight no longer gets stuck; Escape cancels typing the odds; an unexpected error can't leave it stuck on "Patching…".
+Every way the five games create a Pokemon is now covered: starters, gifts, legendaries, roamers, gift and daycare eggs, and wild encounters (grass, surfing, fishing, Rock Smash, Safari, outbreaks, Feebas, Tanoby Unown).
 
-With these, every way the games create a Pokemon is covered.
+Full notes: [RELEASE_NOTES_3.1.0.md](docs/RELEASE_NOTES_3.1.0.md).
 
 ## How Do I Patch The ROM?
 ### Standalone Windows EXE
@@ -124,6 +117,10 @@ ROMs are identified by CRC32 before patching. If a ROM isn't a known clean match
 
 These revisions are recognised but not supported yet, because they haven't been verified with the new engine: FireRed (USA, Europe) Rev 1 `0x84EE4776`, LeafGreen (USA) Rev 0 `0xD69C96CC`, Ruby Rev 0 `0xF0815EE7` and Rev 1 `0x61641576`, Sapphire Rev 0 `0x554DEDC4` and (Europe) Rev 1 `0xBAFEDAE5`.
 
+## Upgrading from 3.0.0
+- Re-patch from your clean ROM (not your 3.0.0-patched one, which KiraPatch refuses anyway). Saves carry over.
+- Nothing you caught with 3.0.0 needs fixing: its shinies are legal; only the odds were off.
+
 ## Upgrading from 2.0.0
 - The patching engine is new. `auto` (the default) now uses it, and the old `canonical`/`reroll` names point to it too.
 - Re-patch from your clean ROM. Don't patch an already-patched ROM, which KiraPatch refuses anyway.
@@ -134,6 +131,8 @@ These revisions are recognised but not supported yet, because they haven't been 
 Validation tooling is development-only and not part of the patcher:
 - `tools/gen3_cpu.py` and `tools/cpu_sweep.py` run the game's own Pokemon generation code on a CPU emulator across many RNG seeds and compare patched results with the unpatched game.
 - `tools/extract_gen3_party_from_save.py`, `tools/extract_gen3_boxes_from_save.py` and `tools/pkhex_headless.py` read the party and PC boxes from a real save and check them with PKHeX.Core.
+- `tools/mgba_wild_check.py` measures the wild shiny rate on a real emulator (mGBA), with real interrupts and encounters back to back.
+- `tools/check_gift_eggs.py`, `check_roamers.py`, `check_outbreaks.py`, `check_feebas.py`, `check_unown.py` and `check_daycare_eggs.py` run those cases patched and unpatched and check the shiny results with PKHeX.Core.
 
 See [Method 1 validation](docs/METHOD1_VALIDATION.md), [wild encounter validation](docs/METHOD_H_VALIDATION.md) and [Tooling v1](docs/TOOLING_BASELINE.md).
 
