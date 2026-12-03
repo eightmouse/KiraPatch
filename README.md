@@ -8,6 +8,9 @@
 
 Higher shiny odds for Gen 3 Pokemon games, with real shinies that match what the game itself can produce.
 
+> [!WARNING]
+> **An updated patcher (3.1.0) arrives later today.** In 3.0.0, wild shiny odds are lower than the setting you pick and come in streaks, with long dry spells in between. Every shiny it makes is still a real, legal one, and starters, gifts and legendaries work as intended. When 3.1.0 is out, re-patch from your clean ROM; your saves carry over. See [Coming in the Next Release](#coming-in-the-next-release).
+
 > [!NOTE]
 > **3.0.0** is a full rework. Starters, gifts, statics, legendaries and wild encounters in all five games, odds all the way down to `1/1`, no freezes, and every shiny checked so far is legal in PKHeX. Coming from 2.0.0? See [Upgrading from 2.0.0](#upgrading-from-200).
 
@@ -75,6 +78,7 @@ Already done and tested in the repo, but not in the 3.0.0 download yet:
 - **Unown in the Tanoby Ruins** (FireRed/LeafGreen) get boosted odds too, every letter in every chamber. Shiny Unown check out legal in PKHeX.
 - **Daycare eggs** in all five games, including Emerald's Everstone breeding. The egg is shiny when you pick it up from the Day Care Man (Emerald decides it a bit earlier, when the egg appears), and it hatches shiny.
 - Gift eggs and roamers are now verified as well (they were already boosted in 3.0.0).
+- **Patcher window:** a "Report a bug" link that opens a pre-filled GitHub issue; a ROM that's already patched says so; the drop highlight no longer gets stuck; Escape cancels typing the odds; an unexpected error can't leave it stuck on "Patching…".
 
 With these, every way the games create a Pokemon is covered.
 

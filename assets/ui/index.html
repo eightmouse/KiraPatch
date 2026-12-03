@@ -134,7 +134,9 @@ input[type=range]::-webkit-slider-thumb {
 .primary[aria-disabled=true] { opacity: .35; cursor: default; }
 .status { font-size: 12.5px; color: var(--muted); margin: 10px 0 0; min-height: 18px; text-align: center; }
 .status.bad { color: var(--bad); }
-footer { padding: 0 22px 14px; color: var(--muted); font-size: 11.5px; display: flex; justify-content: space-between; }
+footer { padding: 0 22px 14px; color: var(--muted); font-size: 11.5px; display: flex; justify-content: space-between; gap: 12px; }
+footer .foot-right { display: flex; gap: 12px; align-items: baseline; }
+footer .link { font-size: 11.5px; }
 .spin { width: 12px; height: 12px; border: 2px solid var(--accent-soft); border-top-color: var(--accent); border-radius: 50%; display: inline-block; animation: spin .7s linear infinite; vertical-align: -2px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 </style>
@@ -178,7 +180,7 @@ footer { padding: 0 22px 14px; color: var(--muted); font-size: 11.5px; display: 
 
   <footer>
     <span>Patched copies are saved next to the originals. Your ROMs are never changed.</span>
-    <span id="supported"></span>
+    <span class="foot-right"><span id="supported"></span><button class="link" id="report">Report a bug</button></span>
   </footer>
 </div>
 <div class="drop-overlay">Drop ROMs to add them</div>
@@ -345,6 +347,12 @@ function wire() {
   $('oddsBig').ondblclick = startOddsEdit;
   $('theme').onclick = () => applyTheme(state.theme === 'dark' ? 'light' : 'dark', true);
   $('patch').onclick = patchAll;
+  $('report').onclick = () => {
+    if (!api) return;
+    // Only what helps fix it: games, revisions, odds and the last message. No file paths.
+    const roms = state.roms.map((r) => `${r.title} (${r.meta})${r.state === 'error' ? ' - failed: ' + r.message : ''}`);
+    api.report_bug({ odds: state.odds, roms, status: $('status').textContent });
+  };
   // Capture phase: pywebview's own drop handler stops the event from bubbling,
   // so a bubbling listener here never hears the drop and the overlay stayed up.
   let depth = 0;
@@ -389,7 +397,7 @@ function previewApi() {
     get_info: async () => ({ version: '3.0 preview', games: 'Ruby · Sapphire · Emerald · FireRed · LeafGreen', theme: new URLSearchParams(location.search).get('theme'), odds: 64, startup: fake }),
     pick_files: async () => [],
     patch: async (p, odds) => { await sleep(500); return { ok: true, output: p, output_name: 'Pokemon - FireRed.shiny_1in' + odds + '.gba' }; },
-    set_theme: () => {}, set_odds: () => {}, show_in_folder: () => {},
+    set_theme: () => {}, set_odds: () => {}, show_in_folder: () => {}, report_bug: () => {},
   };
 }
 </script>

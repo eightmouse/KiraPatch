@@ -12,18 +12,22 @@ import base64
 import ctypes
 import json
 import os
+import platform
 import subprocess
 import sys
 import threading
+import webbrowser
 import zlib
 from pathlib import Path
+from urllib.parse import urlencode
 
 import webview
 from webview.dom import DOMEventHandler
 
 import shiny_patcher as sp
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
+ISSUES_URL = "https://github.com/eightmouse/KiraPatch/issues/new"
 PATCH_MODE = "auto"
 MAX_ROM_BYTES = 32 * 1024 * 1024
 ROM_SUFFIXES = {".gba", ".rom"}
@@ -182,6 +186,27 @@ class Api:
         self._settings["odds"] = int(odds)
         save_settings(self._settings)
 
+    def report_bug(self, context: dict) -> None:
+        """Open a pre-filled GitHub issue in the browser. Nothing is sent from here:
+        the person sees the text, edits it and submits it themselves."""
+        roms = [str(r)[:120] for r in (context.get("roms") or [])][:10]
+        details = "\n".join([
+            f"- KiraPatch {APP_VERSION}",
+            f"- Windows {platform.release()} ({platform.version()})",
+            f"- Odds: 1 in {int(context.get('odds') or 0)}",
+            "- ROMs: " + ("; ".join(roms) if roms else "none added"),
+            f"- Last message: {str(context.get('status') or '-')[:200]}",
+        ])
+        body = (
+            "**What happened?**\n\n\n"
+            "**What did you expect?**\n\n\n"
+            "**Game, emulator and where in the game (route, starter, egg...)**\n\n\n"
+            "**Steps to reproduce**\n1. \n\n"
+            "(Saves or screenshots help a lot: drag them into this box.)\n\n"
+            "---\n" + details + "\n"
+        )
+        webbrowser.open(ISSUES_URL + "?" + urlencode({"title": "Bug: ", "body": body, "labels": "bug"}))
+
     def show_in_folder(self, path: str) -> None:
         target = Path(path)
         if sys.platform == "win32" and target.exists():
@@ -191,7 +216,6 @@ class Api:
 
 
 def webbrowser_open(folder: Path) -> None:
-    import webbrowser
     webbrowser.open(folder.as_uri())
 
 
