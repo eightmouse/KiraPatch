@@ -208,6 +208,7 @@ def apply_title_bar(window: webview.Window | None, theme: str) -> None:
 
 def on_loaded(window: webview.Window, api: Api) -> None:
     def on_drop(event: dict) -> None:
+        window.evaluate_js("KP.setDragging(false)")
         files = (event.get("dataTransfer") or {}).get("files") or []
         paths = [f.get("pywebviewFullPath") for f in files if f.get("pywebviewFullPath")]
         if paths:

@@ -339,11 +339,19 @@ function wire() {
   $('oddsBig').ondblclick = startOddsEdit;
   $('theme').onclick = () => applyTheme(state.theme === 'dark' ? 'light' : 'dark', true);
   $('patch').onclick = patchAll;
+  // Capture phase: pywebview's own drop handler stops the event from bubbling,
+  // so a bubbling listener here never hears the drop and the overlay stayed up.
   let depth = 0;
-  window.addEventListener('dragenter', (e) => { e.preventDefault(); depth++; KP.setDragging(true); });
-  window.addEventListener('dragleave', () => { depth = Math.max(0, depth - 1); if (!depth) KP.setDragging(false); });
-  window.addEventListener('dragover', (e) => e.preventDefault());
-  window.addEventListener('drop', (e) => { e.preventDefault(); depth = 0; KP.setDragging(false); });
+  const done = () => { depth = 0; KP.setDragging(false); };
+  window.addEventListener('dragenter', (e) => { e.preventDefault(); depth++; KP.setDragging(true); }, true);
+  window.addEventListener('dragleave', (e) => {
+    depth = Math.max(0, depth - 1);
+    if (!depth || !e.relatedTarget) done();                // left the window
+  }, true);
+  window.addEventListener('dragover', (e) => { e.preventDefault(); KP.setDragging(true); }, true);
+  window.addEventListener('drop', (e) => { e.preventDefault(); done(); }, true);
+  window.addEventListener('dragend', done, true);
+  window.addEventListener('blur', done);
 }
 
 async function boot(realApi) {
