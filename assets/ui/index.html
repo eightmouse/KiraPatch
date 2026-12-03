@@ -166,8 +166,9 @@ footer { padding: 0 22px 14px; color: var(--muted); font-size: 11.5px; display: 
       <div class="scale"><span>Vanilla</span><span>Always</span></div>
       <p class="hint" id="hint"></p>
       <div class="coverage">
-        <div class="yes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg><span>Starters, gifts and legendaries</span></div>
-        <div class="yes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg><span>Wild encounters in all five games</span></div>
+        <div class="yes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg><span>Starters, gifts, legendaries and roamers</span></div>
+        <div class="yes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg><span>Wild encounters, fishing and Safari</span></div>
+        <div class="yes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg><span>Eggs, outbreaks, Feebas and Unown</span></div>
       </div>
       <div class="push"></div>
       <button class="primary" id="patch" aria-disabled="true">Add a ROM to start</button>
@@ -216,7 +217,7 @@ function nearestPreset(odds) {
 
 function hintFor(odds) {
   if (odds >= 8192) return 'Same as the original games.';
-  if (odds === 1) return 'Almost every Pokemon is shiny. Generation can pause for up to about half a second.';
+  if (odds === 1) return 'Almost every Pokemon is shiny. Wild battles can take a second or two to start.';
   if (odds <= 8) return 'Very generous. Each Pokemon is still one the original game could produce.';
   return `About ${Math.round(8192 / odds)} times more likely than the original 1 in 8,192.`;
 }
@@ -240,7 +241,10 @@ function startOddsEdit() {
   big.replaceWith(input);
   $('oddsEdit').hidden = true;
   input.focus(); input.select();
+  let finished = false;
   const finish = (commit) => {
+    if (finished) return;                                  // removing the input fires blur too
+    finished = true;
     const v = parseInt(input.value.replace(/[^0-9]/g, ''), 10);
     input.replaceWith(big);
     $('oddsEdit').hidden = false;
@@ -320,7 +324,9 @@ async function patchAll() {
   let ok = 0, failed = 0;
   for (const r of targets) {
     r.state = 'busy'; r.message = ''; render();
-    const res = await api.patch(r.path, state.odds);
+    let res;
+    try { res = await api.patch(r.path, state.odds); }
+    catch (err) { res = { ok: false, error: String(err && err.message || err) }; }
     if (res.ok) { r.state = 'done'; r.doneOdds = state.odds; r.output = res.output; r.outputName = res.output_name; ok++; }
     else { r.state = 'error'; r.message = res.error; failed++; }
     render();

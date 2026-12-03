@@ -91,7 +91,10 @@ def inspect_rom(path: Path) -> dict:
     spec = sp.ROM_SPECS_BY_CRC.get(crc)
     if spec is None:
         item["meta"] = f"Unknown CRC 0x{crc:08X}"
-        item["message"] = "Only clean, unmodified ROMs can be patched."
+        if ".shiny_1in" in path.name.lower():
+            item["message"] = "This one is already patched. Pick your original, clean ROM instead."
+        else:
+            item["message"] = "Only clean, unmodified ROMs can be patched."
         return item
     key, title = GAMES.get(spec.game_code, ("", spec.name))
     item.update(title=title, game=key, meta=f"{region_of(spec)} · Rev {spec.revision}")
@@ -118,6 +121,8 @@ def patch_one(path: Path, odds: int) -> dict:
         return {"ok": True, "output": str(output), "output_name": output.name}
     except (OSError, ValueError) as exc:
         return {"ok": False, "error": str(exc)}
+    except Exception as exc:  # never leave the window stuck on "Patching..."
+        return {"ok": False, "error": f"Unexpected error: {exc}"}
 
 
 class Api:
