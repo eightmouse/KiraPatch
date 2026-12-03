@@ -17,7 +17,9 @@ From pret `pokefirered` `src/wild_encounter.c` and `src/pokemon.c`:
 
 Whether an encounter happens at all is rolled with a separate generator and
 does not touch this sequence. Unown in the Tanoby chambers use their own
-letter-based loop.
+letter-based loop: the letter comes from the chamber and slot, and
+`GenerateUnownPersonalityByLetter` draws `Random() << 16 | Random()` until the
+PID gives that letter. There is no nature roll.
 
 Ruby/Sapphire (pret `pokeruby`) have the same chain under different names:
 `GenerateWildMon(info, area, checkRepel)`, `GenerateFishingWildMon(info, rod)`
@@ -60,8 +62,9 @@ The hook runs at the entry of `TryGenerateWildMon` and
    over. The nature roll and PID pairs are computed on a private copy of the
    RNG state with an exact fast `mod 25` (65536 = 11 mod 25). Each attempt
    starts where the previous one ended, so attempts are independent.
-2. Vanilla's own first attempt is kept if it is blocked by repel, is Unown,
-   or no shiny is found. Later blocked or Unown attempts are skipped.
+2. Vanilla's own first attempt is kept if it is blocked by repel or no shiny
+   is found. Later blocked attempts are skipped. (Unown attempts are evaluated
+   with the game's own letter loop; see below.)
    On Ruby/Sapphire the dry-run calls the game's own `PickWildMonNature`, so
    the Safari Zone's extra rolls are reproduced exactly.
 3. The chosen start state is committed at vanilla's point in the frame (the
@@ -107,7 +110,11 @@ PID chain (Emerald: through the relocated `CreateWildMon` when a lead ability
 adds rolls). Feebas and normal catches are searched together, so the share of
 Feebas among shinies stays what it is in the unpatched game.
 
-Not boosted yet: Unown in the Tanoby chambers (FRLG). They stay exactly vanilla.
+Unown (FRLG Tanoby chambers): slot and level matter there (the letter depends
+on the slot), so tables with Unown take the slow path through the game's own
+slot and level functions. For an Unown slot the attempt then reads the chamber
+from the save, looks the letter up in the game's table and calls the game's own
+`GenerateUnownPersonalityByLetter`, so the high-half-first loop is exact.
 
 ## CPU sweeps
 
@@ -126,7 +133,10 @@ vanilla attempt must stay blocked. Half the encounters set the repel flag.
 | FireRed, repel with level 3 lead | 1/64 | 20,000 | 283 | 1/63 | pass (2,110 blocked) |
 | FireRed, surfing | 1/64 | 20,000 | 297 | 1/67 | pass |
 | FireRed, Super Rod | 1/64 | 20,000 | 324 | 1/62 | pass |
-| FireRed, Tanoby chamber (Unown) | 1/1 | 300 | 0 | not boosted | pass (none rerolled) |
+| FireRed, Tanoby chambers 1-7 (Unown) | 1/64 | 1,500 each | 17 to 27 | 1/56 to 1/88 | pass |
+| FireRed, Tanoby chamber, repel | 1/64 | 1,500 | 12 | 1/63 of 750 unblocked | pass (750 blocked) |
+| FireRed, Tanoby chamber (Unown) | 1/1 | 60 | 60 | 100% | pass |
+| LeafGreen, Tanoby chambers 1 and 7 | 1/64 | 3,500 | 51 | 1/69 | pass |
 | LeafGreen, Route 1 grass | 1/64 | 50,000 | 793 | 1/63 | pass |
 | Ruby, Route 101 grass | 1/64 | 100,000 | 1,532 | 1/65 | pass |
 | Ruby, Route 101 grass | 1/1 | 1,000 | 999 | 99.9% | pass |
@@ -181,7 +191,13 @@ python tools/cpu_sweep.py ".roms/Pokemon - Emerald.gba" --wild --mode pidloop --
 python tools/check_outbreaks.py
 python tools/cpu_sweep.py ".roms/Pokemon - Ruby.gba" --wild --mode pidloop --patch-odds 64 --rod 2 --feebas 1
 python tools/check_feebas.py
+python tools/cpu_sweep.py ".roms/Pokemon - Fire Red.gba" --wild --mode pidloop --patch-odds 64 --table 0x083C73D0 --map-num 27
+python tools/check_unown.py
 ```
+
+Shiny Tanoby Unown (`tools/check_unown.py`): 12 from chambers 1, 4 and 7 in
+FireRed and LeafGreen at 1/1, all identical to vanilla at the committed state
+and legal, `Method_1_Unown`.
 
 Shiny Route 119 catches (`tools/check_feebas.py`): 15 from Ruby, Sapphire and
 Emerald at 1/1, all identical to vanilla at the committed state and legal
@@ -241,7 +257,7 @@ the encounter at vanilla's point in the frame. The samples are small.
 
 ## Still open
 
-- Unown in the Tanoby chambers.
-- Mass outbreaks and Feebas have harness sweeps and PKHeX checks, but no gameplay check yet.
+- Mass outbreaks, Feebas and Tanoby Unown have harness sweeps and PKHeX checks,
+  but no gameplay check yet.
 - Rock Smash and Sweet Scent go through `TryGenerateWildMon` and are covered
   by the same hook, but have no dedicated sweep.

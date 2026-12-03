@@ -62,18 +62,20 @@ Any odds from `1/1` to `1/8192` (the base game) work, without freezes.
 In Emerald, a Cute Charm, Static, Magnet Pull, Keen Eye or Intimidate lead (or an active repel, or the Safari Zone) takes the exact path through the game's own code. That's about a quarter of a second per wild encounter at `1/64`, and noticeably longer at very low odds.
 
 ## What Stays at Normal Odds
-These use their own code paths and aren't boosted yet:
-- Daycare eggs (gift eggs like Togepi and Wynaut are boosted)
+In 3.0.0, these use their own code paths and aren't boosted yet. All of them are boosted in the next release (see below):
+- Daycare eggs (gift eggs like Togepi and Wynaut are already boosted)
 - Unown in the Tanoby Ruins (FireRed/LeafGreen)
-- Feebas and mass outbreaks (Ruby/Sapphire/Emerald) in 3.0.0; both are boosted in the next release, see below
+- Feebas and mass outbreaks (Ruby/Sapphire/Emerald)
 
 ## Coming in the Next Release
 Already done and tested in the repo, but not in the 3.0.0 download yet:
 - **Mass outbreaks** (Ruby/Sapphire/Emerald, the TV outbreaks like Seedot and Skitty) get boosted odds too, including with ability leads and repels. Shiny outbreak Pokemon check out legal in PKHeX.
 - **Feebas** (Route 119) gets boosted odds too, in all three Hoenn games, with any lead. The patch doesn't change how often you hook Feebas versus Carvanha; it only makes whatever you hook more likely to be shiny. Shiny Feebas check out legal in PKHeX.
+- **Unown in the Tanoby Ruins** (FireRed/LeafGreen) get boosted odds too, every letter in every chamber. Shiny Unown check out legal in PKHeX.
+- **Daycare eggs** in all five games, including Emerald's Everstone breeding. The egg is shiny when you pick it up from the Day Care Man (Emerald decides it a bit earlier, when the egg appears), and it hatches shiny.
 - Gift eggs and roamers are now verified as well (they were already boosted in 3.0.0).
 
-Still being worked on: Tanoby Unown, then daycare eggs.
+With these, every way the games create a Pokemon is covered.
 
 ## How Do I Patch The ROM?
 ### Standalone Windows EXE

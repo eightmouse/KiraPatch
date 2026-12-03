@@ -966,6 +966,7 @@ def patch_data_pidloop(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[s
     changes = []
     if spec.game_code in {"BPRE", "BPGE", "AXVE", "AXPE", "BPEE"}:
         changes = patch_wild(data, spec, plan, site)
+        changes += patch_eggs(data, spec, plan, site)
     return changes + [
         f"0x{site.pid_site:06X}: CreateBoxMon personality -> pidloop hook at 0x{cave:06X} "
         f"({len(hook)} bytes in end-of-ROM free space, via _call_via_r1 at 0x{call_via_r1:06X}; "
@@ -1583,6 +1584,33 @@ def _feebas_site(data: bytearray, wild: WildSites) -> FeebasSite | None:
     return FeebasSite(entry, calls[0][1], cf_call, r4_loads[0], calls[3][1], r4_loads[1])
 
 
+def _unown_site(data: bytearray, generate: int) -> tuple[int, int, int, int]:
+    """FRLG GenerateWildMon's Unown branch: (gSaveBlock1Ptr, first chamber map
+    number, letter table, GenerateUnownPersonalityByLetter). The letter is
+    table[(mapNum - first) * 12 + slot]."""
+    for off in range(generate, generate + 0x40, 2):
+        if (read_halfword(data, off) & 0xF8FF) == 0x28C9 and (read_halfword(data, off + 2) & 0xFF00) == 0xD000:
+            hw = read_halfword(data, off + 2)
+            target = off + 6 + 2 * ((hw & 0xFF) - (0x100 if hw & 0x80 else 0))
+            break
+    else:
+        raise ValueError("wild: no Unown branch in GenerateWildMon.")
+    loads: dict[int, int] = {}
+    base = None
+    for pc in range(target, target + 0x30, 2):
+        hw = read_halfword(data, pc)
+        if (hw & 0xF800) == 0x4800 and (hw >> 8) & 7 not in loads:
+            lit = ((pc + 4) & ~3) + ((hw & 0xFF) << 2)
+            loads[(hw >> 8) & 7] = int.from_bytes(data[lit:lit + 4], "little")
+        elif (hw & 0xFF00) == 0x3900 and base is None:
+            base = hw & 0xFF
+        elif (hw & 0xF800) == 0xF000:
+            if 0 not in loads or 2 not in loads or base is None:
+                break
+            return loads[0], base, loads[2], decode_thumb_bl_target(data, pc)
+    raise ValueError("wild: unexpected Unown branch in GenerateWildMon.")
+
+
 def _displaced(data: bytearray, start: int, length: int) -> bytes:
     """Prologue bytes moved into the hook; must not depend on their address."""
     for off in range(start, start + length, 2):
@@ -1879,7 +1907,25 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.hw(0x0600, 0x2800); a.b_cond(COND_EQ, "skip")        # blocked by repel
     a.label("no_repel")
     if wild.unown_branch:
-        a.hw(0x8868, 0x28C9); a.b_cond(COND_EQ, "skip")    # ldrh r0,[r5,#2]; Unown?
+        # Unown (Tanoby chambers): the letter comes from the chamber and slot, and
+        # the game's own GenerateUnownPersonalityByLetter draws the PID (high half
+        # first, until the letter matches). No nature roll.
+        sb1_ptr, first_chamber, letters, unown_pid = _unown_site(data, wild.generate)
+        a.hw(0x8868, 0x28C9); a.b_cond(COND_NE, "not_unown")   # ldrh r0,[r5,#2]; Unown?
+        a.ldr_lit(0, "sb1ptr", sb1_ptr)
+        a.hw(0x6800, 0x7941)                               # r1 = gSaveBlock1Ptr->location.mapNum
+        a.hw(0x3900 | first_chamber, 0x0609, 0x1609)       # r1 = (s8)(mapNum - first chamber)
+        a.hw(0x0048, 0x1840, 0x0080, 0x1980)               # r0 = chamber * 12 + slot
+        a.ldr_lit(2, "unownletters", letters)
+        a.hw(0x1880, 0x7800)                               # r0 = letter
+        call("unownpid", unown_pid)                        # r0 = PID, gRngValue advanced
+        a.hw(0x0C01, 0x0400, 0x0C00, 0x4041)               # r1 = (pid >> 16) ^ (pid & 0xFFFF)
+        a.hw(0x9F01, 0x68F8, 0x4041)                       # r1 ^= tid ^ sid
+        a.hw(0x2202, 0x2907); a.b_cond(COND_LS, "unown_end")
+        a.hw(0x2201)
+        a.label("unown_end")
+        a.b("done")
+        a.label("not_unown")
     a.ldr_lit(1, "rng", pid.rng_value)
     a.hw(0x6808)                                           # ldr r0,[r1] (state after slot and level)
     a.ldr_lit(2, "mul", LCG_MULTIPLIER)
@@ -1992,6 +2038,209 @@ def patch_wild(data: bytearray, spec: RomSpec, plan: OddsPlan, pid: PidLoopSite)
         f"0x{wild.try_generate:06X}/0x{fish_entry:06X}: TryGenerateWildMon / fishing "
         f"-> wild hook at 0x{cave:06X} ({len(code)} bytes; up to {plan.reroll_attempts} attempts{detail})",
     ]
+
+# --- Daycare eggs -----------------------------------------------------------------
+#
+# RS/FRLG: the daycare stores only the PID's low half when the egg is made; the
+# high half is the first Random() of SetInitialEggData at pickup, right before
+# CreateMon draws the IVs. The hook searches start states for that one call.
+# Emerald: _TriggerPendingDaycareEgg makes the whole PID, high half from Random2
+# (seeded from gMain.vblankCounter2 as the function starts) and low half from
+# Random() (with the Everstone loop using both). The hook seeds Random2 where the
+# game does, then runs the rest of the game's own function on each candidate
+# main-RNG state, restoring Random2 after each try.
+
+DAYCARE_OFFSPRING_PERSONALITY = 0x118
+
+
+@dataclass(frozen=True)
+class EggSite:
+    entry: int               # SetInitialEggData (RS/FRLG) or _TriggerPendingDaycareEgg (Emerald)
+    displaced: int           # prologue bytes run by the stub before resuming
+    resume: int              # where the original code continues
+    seed_rng2: int = 0       # Emerald: SeedRng2
+    main_vblank: int = 0     # Emerald: &gMain (vblankCounter2 at +0x24)
+    rng2_value: int = 0      # Emerald: gRng2Value
+
+
+_EGG_PICKUP_TAIL = (0x218C, 0x0049, 0x1864, 0x8821, 0x0400, 0x4301)  # r4 += 0x118; r1 = low | Random() << 16
+
+
+def find_egg_site(data: bytearray, random_target: int) -> EggSite:
+    hits = []
+    for off in range(0, len(data) - 16, 2):
+        if read_halfword(data, off) != 0x218C or not _match_halfwords(data, off, _EGG_PICKUP_TAIL):
+            continue
+        try:
+            if decode_thumb_bl_target(data, off - 4) != random_target:
+                continue
+        except ValueError:
+            continue
+        entry = off - 4
+        while entry > off - 0x24 and (read_halfword(data, entry) & 0xFF00) != 0xB500:
+            entry -= 2
+        if (read_halfword(data, entry) & 0xFF00) == 0xB500:
+            hits.append(entry)
+    if len(hits) != 1:
+        raise ValueError(f"eggs: expected one SetInitialEggData, found {len(hits)}.")
+    entry = hits[0]
+    length = len(_entry_patch(entry, 0))
+    _displaced(data, entry, length)
+    return EggSite(entry, length, entry + length)
+
+
+def find_egg_site_emerald(data: bytearray, random_target: int) -> EggSite:
+    hits = []
+    for off in range(0, len(data) - 16, 2):
+        if read_halfword(data, off) != 0x8C80:                  # ldrh r0,[r0,#0x24]
+            continue
+        entry = off - 8
+        if not _match_halfwords(data, entry, (0xB5F0, 0x1C05, 0x2600)) or (read_halfword(data, off - 2) & 0xFF00) != 0x4800:
+            continue
+        try:
+            seed = decode_thumb_bl_target(data, off + 2)
+        except ValueError:
+            continue
+        body = [t for _, t in _bl_targets(data, off + 6, off + 0x60)]
+        if random_target not in body or read_halfword(data, seed + 4) & 0xFF00 != 0x4900:
+            continue
+        lit = ((off - 2 + 4) & ~3) + ((read_halfword(data, off - 2) & 0xFF) << 2)
+        main = int.from_bytes(data[lit:lit + 4], "little")
+        lit2 = ((seed + 4 + 4) & ~3) + ((read_halfword(data, seed + 4) & 0xFF) << 2)
+        hits.append(EggSite(entry, 6, off + 6, seed, main, int.from_bytes(data[lit2:lit2 + 4], "little")))
+    if len(hits) != 1:
+        raise ValueError(f"eggs: expected one _TriggerPendingDaycareEgg, found {len(hits)}.")
+    return hits[0]
+
+
+def _emit_tid_sid(a: "ThumbAsm", pid: PidLoopSite) -> None:
+    """r1 = TID ^ SID; clobbers r0, r2."""
+    a.ldr_lit(0, "sb2", pid.save_block2_ptr)
+    if pid.save_block2_indirect:
+        a.hw(0x6800)                                       # ldr r0,[r0]
+    a.hw(0x7A81, 0x7AC2, 0x0212, 0x4311)                   # r1 = TID
+    a.hw(0x7B02, 0x7B43, 0x021B, 0x431A)                   # r2 = SID
+    a.hw(0x4051)                                           # eors r1,r2
+
+
+def _emit_phase_commit(a: "ThumbAsm", pid: PidLoopSite) -> None:
+    """Wait for the start scanline (r5) if the search drifted, then gRngValue = r6."""
+    a.ldr_lit(1, "vcount", REG_VCOUNT_ADDR)
+    a.hw(0x880A, 0x1B52)                                   # ldrh r2,[r1]; subs r2,r2,r5
+    a.b_cond(COND_PL, "egg_drift")
+    a.hw(0x3200 | SCANLINES_PER_FRAME)                     # adds r2,#228
+    a.label("egg_drift")
+    a.hw(0x2A00 | PIDLOOP_PHASE_TOLERANCE); a.b_cond(COND_LS, "egg_store")
+    a.label("egg_wait")
+    a.hw(0x880A, 0x42AA); a.b_cond(COND_NE, "egg_wait")    # ldrh r2,[r1]; cmp r2,r5
+    a.label("egg_store")
+    a.ldr_lit(1, "rng", pid.rng_value)
+    a.hw(0x600E)                                           # str r6,[r1]
+
+
+def build_egg_hook(cave: int, data: bytearray, egg: EggSite, pid: PidLoopSite, attempts: int) -> bytes:
+    a = ThumbAsm(cave)
+    fn = lambda off: (ROM_EXEC_BASE + off) | 1
+    prologue = [read_halfword(data, egg.entry + o) for o in range(0, egg.displaced, 2)]
+    if not egg.seed_rng2:
+        # SetInitialEggData(mon, species, daycare): find a start state whose first
+        # Random() makes (high << 16 | stored low) shiny.
+        a.hw(0xB507, 0xB4F0)                               # push {r0,r1,r2,lr}; push {r4-r7}
+        a.hw(0x208C, 0x0040, 0x5A14)                       # r4 = daycare->offspringPersonality (low half)
+        _emit_tid_sid(a, pid)
+        a.hw(0x404C)                                       # r4 ^= tid ^ sid
+        a.ldr_lit(0, "vcount", REG_VCOUNT_ADDR)
+        a.hw(0x8805)                                       # r5 = start scanline
+        a.ldr_lit(0, "rng", pid.rng_value)
+        a.hw(0x6806)                                       # r6 = state
+        a.ldr_lit(7, "attempts", attempts)
+        a.ldr_lit(2, "mul", LCG_MULTIPLIER)
+        a.ldr_lit(3, "inc", LCG_INCREMENT)
+        a.label("egg_loop")
+        a.hw(0x1C30, 0x4350, 0x18C0)                       # r0 = next(r6)
+        a.hw(0x0C01, 0x4061, 0x2907)                       # high ^ low ^ tid ^ sid < 8?
+        a.b_cond(COND_LS, "egg_found")
+        a.hw(0x1C06, 0x3F01); a.b_cond(COND_NE, "egg_loop")
+        a.ldr_lit(0, "rng", pid.rng_value)
+        a.hw(0x6806)                                       # none: vanilla's own state
+        a.label("egg_found")
+        _emit_phase_commit(a, pid)
+        a.hw(0xBCF0, 0xBC0F, 0x469E)                       # pop {r4-r7}; pop {r0-r3}; mov lr,r3
+        a.hw(*prologue)
+        a.ldr_lit(3, "resume", fn(egg.resume))
+        a.hw(0x4718)                                       # bx r3
+        a.flush_pool()
+        return a.finish()
+
+    # Emerald: _TriggerPendingDaycareEgg(daycare).
+    a.hw(0xB501)                                           # push {r0,lr}
+    a.ldr_lit(0, "gmain", egg.main_vblank)
+    a.hw(0x8C80)                                           # r0 = gMain.vblankCounter2
+    a.ldr_lit(3, "seedrng2", fn(egg.seed_rng2))
+    a.bl_label("egg_call_r3")                              # SeedRng2, where the game calls it
+    a.hw(0xB4F0, 0xB084)                                   # push {r4-r7}; sub sp,#16
+    a.hw(0x9C08)                                           # r4 = daycare ([sp,#32])
+    a.ldr_lit(0, "vcount", REG_VCOUNT_ADDR)
+    a.hw(0x8805)                                           # r5 = start scanline
+    _emit_tid_sid(a, pid)
+    a.hw(0x9100)                                           # [sp,#0] = tid ^ sid
+    a.ldr_lit(0, "rng2", egg.rng2_value)
+    a.hw(0x6800, 0x9001)                                   # [sp,#4] = gRng2Value (seeded)
+    a.ldr_lit(0, "rng", pid.rng_value)
+    a.hw(0x6806, 0x9602)                                   # r6 = state; [sp,#8] = s0
+    a.ldr_lit(7, "attempts", attempts)
+    a.label("egg_loop")
+    a.ldr_lit(0, "ime", REG_IME_ADDR)
+    a.hw(0x8801, 0x9103, 0x2100, 0x8001)                   # [sp,#12] = IME; IME = 0
+    a.ldr_lit(0, "rng", pid.rng_value)
+    a.hw(0x6006, 0x1C20)                                   # gRngValue = r6; r0 = daycare
+    a.bl_label("egg_rest")                                 # the game's own function, after SeedRng2
+    a.ldr_lit(0, "ime", REG_IME_ADDR)
+    a.hw(0x9903, 0x8001)                                   # restore IME
+    a.ldr_lit(0, "rng2", egg.rng2_value)
+    a.hw(0x9901, 0x6001)                                   # gRng2Value back to the seeded value
+    a.hw(0x208C, 0x0040, 0x5820)                           # r0 = daycare->offspringPersonality
+    a.hw(0x0C01, 0x0400, 0x0C00, 0x4041)                   # r1 = hi ^ lo
+    a.hw(0x9800, 0x4041, 0x2907)                           # ^= tid ^ sid; < 8?
+    a.b_cond(COND_LS, "egg_found")
+    a.ldr_lit(0, "rng", pid.rng_value)
+    a.hw(0x6806)                                           # next attempt starts where this one ended
+    a.hw(0x3F01); a.b_cond(COND_NE, "egg_loop")
+    a.hw(0x9E02)                                           # none: vanilla's own state
+    a.label("egg_found")
+    _emit_phase_commit(a, pid)
+    a.hw(0xB004, 0xBCF0, 0xBC09, 0x469E)                   # add sp,#16; pop {r4-r7}; pop {r0,r3}; mov lr,r3
+    a.label("egg_rest")                                    # the original function, minus SeedRng2
+    a.hw(*prologue)
+    a.ldr_lit(3, "resume", fn(egg.resume))
+    a.hw(0x4718)                                           # bx r3
+    a.label("egg_call_r3")
+    a.hw(0x4718)
+    a.flush_pool()
+    return a.finish()
+
+
+def patch_eggs(data: bytearray, spec: RomSpec, plan: OddsPlan, pid: PidLoopSite) -> list[str]:
+    if spec.game_code == "BPEE":
+        egg = find_egg_site_emerald(data, pid.random_target)
+        what = "_TriggerPendingDaycareEgg"
+    else:
+        egg = find_egg_site(data, pid.random_target)
+        what = "SetInitialEggData"
+    size = len(build_egg_hook(0, data, egg, pid, plan.reroll_attempts))
+    cave = find_free_space(data, size)
+    code = build_egg_hook(cave, data, egg, pid, plan.reroll_attempts)
+    if len(code) != size:
+        raise ValueError("eggs: hook size changed between passes.")
+    patch = _entry_patch(egg.entry, cave)
+    if len(patch) > egg.displaced and not egg.seed_rng2:
+        raise ValueError("eggs: entry patch longer than the displaced prologue.")
+    if egg.seed_rng2 and len(patch) > egg.resume - egg.entry:
+        raise ValueError("eggs: entry patch runs past SeedRng2.")
+    data[cave:cave + len(code)] = code
+    data[egg.entry:egg.entry + len(patch)] = patch
+    return [f"0x{egg.entry:06X}: {what} -> daycare egg hook at 0x{cave:06X} "
+            f"({len(code)} bytes; up to {plan.reroll_attempts} attempts)"]
 
 
 def detect_site_format(data: bytearray, site: PatchSite) -> str:

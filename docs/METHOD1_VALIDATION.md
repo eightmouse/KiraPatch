@@ -136,6 +136,41 @@ results with headless PKHeX.Core 26.10.18:
 Gifts and legendaries call `CreateMon` the same way as starters, which are
 covered by the sweeps and gameplay checks above.
 
+## Daycare eggs
+
+Daycare eggs don't take a random personality from `CreateMon`; the game builds
+the PID itself and passes it in:
+
+- Ruby/Sapphire, FireRed/LeafGreen: when the egg appears, the daycare stores a
+  low half, `Random() % 0xFFFE + 1`. At pickup, `SetInitialEggData` draws the
+  high half with one `Random()` and calls `CreateMon` with
+  `high << 16 | low`, which then draws the IVs. The hook sits at the entry of
+  `SetInitialEggData` and looks for a start state whose first `Random()` makes
+  that PID shiny, then commits it at vanilla's point in the frame (the same
+  scanline wait as the starter hook).
+- Emerald: `_TriggerPendingDaycareEgg` makes the whole PID when the egg
+  appears. The high half comes from a second generator, `Random2`, seeded from
+  `gMain.vblankCounter2` as the function starts; the low half from `Random()`
+  (with an Everstone parent, both in a loop until the nature matches). The hook
+  seeds `Random2` exactly where the game does, then runs the rest of the game's
+  own function for each candidate `Random()` state, restoring `Random2` after
+  each try. Only the main generator's start state is chosen.
+
+`tools/check_daycare_eggs.py` runs the game's own functions, patched and
+unpatched, and builds the egg with `SetInitialEggData`:
+
+| Game | 1/64 | 1/1 | Matches vanilla at the committed state |
+|---|---|---|---|
+| FireRed, LeafGreen, Ruby, Sapphire | 1,500 eggs each, 25 shiny | 40 of 40 shiny | all |
+| Emerald | 1,500 eggs, 24 shiny | 40 of 40 shiny | all |
+| Emerald, Everstone parent | 600 eggs, 8 shiny | 40 of 40 shiny | all |
+
+PKHeX recognizes the shiny eggs (no PID or IV complaints; Gen 3 egg PIDs have
+no checkable correlation) but flags the egg nickname's trailing bytes. An
+unpatched egg built the same way in the harness gets the identical flag, so it
+comes from the harness's memory, not the patch. A hatched egg from real
+gameplay is still to be checked.
+
 ## Still open
 
 - Gameplay checks on Sapphire (its code is identical to Ruby's apart from
