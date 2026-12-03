@@ -2258,7 +2258,14 @@ def build_egg_hook(cave: int, data: bytearray, egg: EggSite, pid: PidLoopSite, a
         a.hw(0x1C30, 0x4350, 0x18C0)                       # r0 = next(r6)
         a.hw(0x0C01, 0x4061, 0x2907)                       # high ^ low ^ tid ^ sid < 8?
         a.b_cond(COND_LS, "egg_found")
-        a.hw(0x1C06, 0x3F01); a.b_cond(COND_NE, "egg_loop")
+        # Next candidate a large jump further on (as in the wild search): chaining
+        # single steps made pickups close together re-search the same states.
+        jump_mul, jump_add = lcg_jump(WILD_CANDIDATE_JUMP)
+        a.ldr_lit(1, "jump_mul", jump_mul)
+        a.hw(0x434E)                                       # muls r6,r1
+        a.ldr_lit(1, "jump_add", jump_add)
+        a.hw(0x1876)                                       # adds r6,r6,r1
+        a.hw(0x3F01); a.b_cond(COND_NE, "egg_loop")
         a.ldr_lit(0, "rng", pid.rng_value)
         a.hw(0x6806)                                       # none: vanilla's own state
         a.label("egg_found")
@@ -2301,8 +2308,11 @@ def build_egg_hook(cave: int, data: bytearray, egg: EggSite, pid: PidLoopSite, a
     a.hw(0x0C01, 0x0400, 0x0C00, 0x4041)                   # r1 = hi ^ lo
     a.hw(0x9800, 0x4041, 0x2907)                           # ^= tid ^ sid; < 8?
     a.b_cond(COND_LS, "egg_found")
-    a.ldr_lit(0, "rng", pid.rng_value)
-    a.hw(0x6806)                                           # next attempt starts where this one ended
+    jump_mul, jump_add = lcg_jump(WILD_CANDIDATE_JUMP)
+    a.ldr_lit(1, "jump_mul", jump_mul)
+    a.hw(0x434E)                                           # r6 = next candidate, a large jump on
+    a.ldr_lit(1, "jump_add", jump_add)
+    a.hw(0x1876)
     a.hw(0x3F01); a.b_cond(COND_NE, "egg_loop")
     a.hw(0x9E02)                                           # none: vanilla's own state
     a.label("egg_found")

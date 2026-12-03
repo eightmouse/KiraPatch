@@ -165,6 +165,15 @@ unpatched, and builds the egg with `SetInitialEggData`:
 | Emerald | 1,500 eggs, 24 shiny | 40 of 40 shiny | all |
 | Emerald, Everstone parent | 600 eggs, 8 shiny | 40 of 40 shiny | all |
 
+Candidates after vanilla's own state start a large fixed jump apart on the RNG
+cycle, as in the wild search (3.1.0 chained them one step at a time, so pickups
+close together re-searched the same states). On mGBA with eggs made back to back
+(`tools/mgba_wild_check.py ... egg`): chained, FireRed 1/2 gave 5 shiny in 2,265
+and Ruby 12 in 2,524; with jumps, FireRed 1/2 51% and 1/64 1 in 66, Ruby 1/2 50%
+and 1/64 1 in 61, Emerald 1/2 47 of 105. Starters and gifts (`createmon`) were
+already right, about 50% at 1/2 in all three games: a search that finds nothing
+leaves the state past everything it tried, so the next one starts fresh.
+
 PKHeX recognizes the shiny eggs (no PID or IV complaints; Gen 3 egg PIDs have
 no checkable correlation) but flags the egg nickname's trailing bytes. An
 unpatched egg built the same way in the harness gets the identical flag, so it
