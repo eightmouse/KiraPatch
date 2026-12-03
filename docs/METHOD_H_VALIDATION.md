@@ -69,7 +69,32 @@ The hook runs at the entry of `TryGenerateWildMon` and
    the Safari Zone's extra rolls are reproduced exactly.
 3. The chosen start state is committed at vanilla's point in the frame (the
    same scanline wait as Method 1), and the original function then runs
-   unchanged.
+   unchanged, called by the hook.
+4. The hook checks the result. Once a frame, the VBlank interrupt calls
+   `Random()` (`VBlankIntr` in all five games; that is where Method 2 and 4
+   come from). The dry run can't see it, and when VBlank lands before the PID
+   is complete the game makes a different, non-shiny Pokemon. So if a shiny was
+   expected and the result isn't one, the hook searches again from the current
+   state (with the full 1/1 search budget, since the first search already
+   decided this encounter is shiny) and reruns the game's function right away,
+   up to 8 runs in all. Each result is one uninterrupted run of the game's own
+   code from some state; only the last one is kept.
+
+3.0.0 did not have step 4. How much it lost depended on where in the frame the
+encounter started: with the CPU harness's simulated VBlank (one `Random()` at
+scanline 160, the scanline register following the clock), FireRed at 1/2 gave
+12 shinies in 30 when the encounter started at scanline 40 but none in 30 at
+scanline 150. With step 4: 20 of 40 at scanline 40 and 19 of 40 at scanline
+150, where every shiny needed 2 to 5 runs. Starters, gifts, roamers and eggs
+were not affected: their hooks set the state a few instructions before the PID
+is drawn.
+
+Stack: while the game's function runs, the hook keeps its own 24-byte frame
+(the arguments for a rerun, the run count, the caller's return address) on the
+stack. Measured in the harness, the deepest point during wild generation is
+24 bytes (FireRed), 8 (Ruby) and 12 (Emerald) below vanilla's. The 3.0.0
+battle crash came from a 1,016-byte gap; the deepest stack use in the games is
+in battle and menu code, not here.
 
 Emerald: when an active repel, the Safari Zone or a lead ability with extra
 rolls is involved, each attempt runs a relocated copy of the game's own

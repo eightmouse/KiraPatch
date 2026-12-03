@@ -1010,6 +1010,7 @@ EMERALD_WILD_ABILITIES = (9, 22, 28, 42, 46, 51, 55, 56, 72)
 ABILITY_SYNCHRONIZE = 28
 EMERALD_LEVEL_ABILITIES = (46, 55, 72)  # Pressure, Hustle, Vital Spirit: one extra level roll
 WILD_MAX_ITERATION_FACTOR = 4  # cap on dry-run attempts, including skipped ones
+WILD_RETRIES = 8  # runs of the game's own function when VBlank spoils a found shiny
 
 
 @dataclass(frozen=True)
@@ -1021,6 +1022,7 @@ class FeebasSite:
     feebas_info: int    # the Feebas WildPokemon entry (address)
     header_fn: int      # GetCurrentMapWildMonHeader
     headers: int        # gWildMonHeaders (address)
+    merge: int = 0      # where both branches continue (r4 = species): stats, battle start
 
 
 @dataclass(frozen=True)
@@ -1581,7 +1583,14 @@ def _feebas_site(data: bytearray, wild: WildSites) -> FeebasSite | None:
     if len(_entry_patch(entry, 0)) > cf_call + 4 - entry:
         return None
     _displaced(data, entry, cf_call - entry)
-    return FeebasSite(entry, calls[0][1], cf_call, r4_loads[0], calls[3][1], r4_loads[1])
+    after_generate = calls[2][0] + 4
+    hw = read_halfword(data, after_generate)
+    if (hw & 0xF800) != 0xE000:                            # b <merge> after CreateWildMon
+        return None
+    merge = after_generate + 4 + 2 * ((hw & 0x7FF) - (0x800 if hw & 0x400 else 0))
+    if read_halfword(data, callers[0] + 4) & 0xFFC0 != 0x0400 or merge != callers[0] + 8:
+        return None                                        # fishing result -> r4 right before merge
+    return FeebasSite(entry, calls[0][1], cf_call, r4_loads[0], calls[3][1], r4_loads[1], merge)
 
 
 def _unown_site(data: bytearray, generate: int) -> tuple[int, int, int, int]:
@@ -1653,19 +1662,43 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.label("call_r3")
     a.hw(0x4718, 0x46C0)                                   # bx r3; nop
 
-    # Entry stubs: run the search, then the displaced prologue, then resume.
+    # Entry stubs. Search, then run the game's own function as a subroutine. VBlank
+    # calls Random() once a frame, and when it lands before the PID is complete it
+    # changes the result: if the search expected a shiny and the result is not one,
+    # search again from the current state and rerun (WILD_RETRIES runs at most).
+    # Every result is one uninterrupted run of the game's own code.
+    def shiny_check(out: str) -> None:                     # gEnemyParty[0] shiny -> out
+        a.ldr_lit(1, "enemy", wild.enemy_party)
+        a.hw(0x680A, 0x684B, 0x405A)                       # r2 = pid ^ otid
+        a.hw(0x0C13, 0x0412, 0x0C12, 0x405A, 0x2A07)       # fold halves; cmp #7
+        a.b_cond(COND_LS, out)
+
     for kind, entry, length in stub_kinds:
         a.label(f"stub{kind}")
-        # No extra stack: the main stack is only a few hundred bytes deep, with
-        # IWRAM variables right below it (a 1 KB gap corrupted Emerald battles).
-        a.hw(0xB507)                                       # push {r0,r1,r2,lr}
+        a.hw(0xB517, 0xB081)                               # push {r0,r1,r2,r4,lr}; sub sp,#4
+        a.hw(0x2400 | WILD_RETRIES)                        # r4 = runs left
+        a.label(f"retry{kind}")
+        a.hw(0x9801, 0x9902, 0x9A03)                       # args
         if kind == 1:
             a.hw(0x2200)                                   # movs r2,#0 (no repel check)
         if kind == 2:
             a.hw(0x1C02, 0x2000, 0x2100)                   # r2 = flags (arg 0); r0 = r1 = 0
-        a.hw(0x2300 | kind)                                # movs r3,#kind
+        a.hw(0x2300 | kind, 0x2C00 | WILD_RETRIES)        # movs r3,#kind; first run?
+        a.b_cond(COND_EQ, f"first{kind}")
+        a.hw(0x3380)                                       # retry: r3 |= 0x80 (no phase wait)
+        a.label(f"first{kind}")
         a.bl_label("search")
-        a.hw(0xBC0F, 0x469E)                               # pop {r0-r3}; mov lr,r3
+        a.hw(0x9000)                                       # [sp] = shiny expected
+        a.hw(0x9801, 0x9902, 0x9A03)
+        a.bl_label(f"orig{kind}")                          # the game's own function
+        a.hw(0x9900, 0x2900); a.b_cond(COND_EQ, f"out{kind}")
+        if kind != 1:
+            a.hw(0x2800); a.b_cond(COND_EQ, f"out{kind}")  # no encounter: keep it
+        shiny_check(f"out{kind}")
+        a.hw(0x3C01); a.b_cond(COND_NE, f"retry{kind}")
+        a.label(f"out{kind}")
+        a.hw(0xB001, 0xBC0E, 0xBC10, 0xBC02, 0x4708)       # add sp,#4; pop {r1-r3}; pop {r4}; pop {r1}; bx r1
+        a.label(f"orig{kind}")
         for off in range(0, length, 2):
             a.hw(read_halfword(data, entry + off))
         _displaced(data, entry, length)
@@ -1675,30 +1708,62 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
 
     fb = wild.feebas
     if fb is not None:
-        # FishingWildEncounter(rod): search with the fishing table and rod as
-        # GenerateFishingWildMon would get them; each attempt starts with CheckFeebas.
+        # FishingWildEncounter(rod): its own prologue, then search, CheckFeebas and
+        # the Feebas or normal catch as the game does them (checked and retried
+        # like the others), then on into the game's code at the merge point with
+        # r4 = species for the stats, angler and battle start.
+        def fish_info() -> None:                           # r0 = gWildMonHeaders[map].fishMonsInfo
+            call("wildheader", fb.header_fn)
+            a.hw(0x0400, 0x0C00)                           # r0 = header index (u16)
+            a.hw(0x0081, 0x1809, 0x0089)                   # r1 = index * 20
+            a.ldr_lit(2, "fishinfo", fb.headers + 0x10)
+            a.hw(0x1889, 0x6808)
+
         a.label("stub3")
-        a.hw(0xB507)                                       # push {r0,r1,r2,lr}
-        call("wildheader", fb.header_fn)
-        a.hw(0x0400, 0x0C00)                               # r0 = header index (u16)
-        a.hw(0x0081, 0x1809, 0x0089)                       # r1 = index * 20
-        a.ldr_lit(2, "fishinfo", fb.headers + 0x10)
-        a.hw(0x1889, 0x6808)                               # r0 = gWildMonHeaders[index].fishMonsInfo
-        a.hw(0x9900, 0x0609, 0x0E09)                       # r1 = rod
-        a.hw(0x2200, 0x2303)                               # r2 = 0; kind 3
-        a.bl_label("search")
-        a.hw(0xBC0F, 0x469E)                               # pop {r0-r3}; mov lr,r3
         for off in range(fb.entry, fb.cf_call, 2):
-            a.hw(read_halfword(data, off))
-        call("checkfeebas", fb.check_feebas)               # the displaced `bl CheckFeebas`
-        a.ldr_lit(3, "resume3", fn(fb.cf_call + 4))
+            a.hw(read_halfword(data, off))                 # push {r4,r5,lr}; r5 = rod
+        a.hw(0xB082, 0x2000 | WILD_RETRIES, 0x9001)        # sub sp,#8; [sp,#4] = runs left
+        a.label("retry3")
+        fish_info()
+        a.hw(0x1C29, 0x2200)                               # r1 = rod; r2 = 0
+        a.hw(0x9B01, 0x2B00 | WILD_RETRIES)                # first run?
+        a.b_cond(COND_EQ, "first3")
+        a.hw(0x2383); a.b("go3")                           # retry: kind 3 | 0x80 (no phase wait)
+        a.label("first3")
+        a.hw(0x2303)                                       # kind 3
+        a.label("go3")
+        a.bl_label("search")
+        a.hw(0x9000)                                       # [sp] = shiny expected
+        call("checkfeebas", fb.check_feebas)
+        a.hw(0x0600); a.b_cond(COND_EQ, "fb_fish")
+        a.ldr_lit(0, "fbinfo", fb.feebas_info)
+        call("level", wild.level)
+        a.hw(0x1C01)                                       # r1 = level
+        a.ldr_lit(0, "fbinfo", fb.feebas_info)
+        a.hw(0x8844, 0x1C20)                               # r4 = r0 = Feebas species
+        call("createwild", wild.generate)
+        a.b("fb_check")
+        a.label("fb_fish")
+        fish_info()
+        a.hw(0x1C29)                                       # r1 = rod
+        call("fishmon", wild.fishing)
+        a.hw(0x0400, 0x0C04)                               # r4 = species
+        a.label("fb_check")
+        a.hw(0x9800, 0x2800); a.b_cond(COND_EQ, "fb_out")
+        shiny_check("fb_out")
+        a.hw(0x9801, 0x3801, 0x9001); a.b_cond(COND_NE, "retry3")
+        a.label("fb_out")
+        a.hw(0xB002)                                       # add sp,#8
+        a.ldr_lit(3, "fbmerge", fn(fb.merge))
         a.hw(0x4718)                                       # bx r3
         a.flush_pool()
 
-    # search(info, area_or_rod, flags, kind). Frame: [0]info [4]area [8]flags
-    # [12]tid^sid [16]kind [20]start scanline [24]s0 [28]path [32]lead nature
+    # search(info, area_or_rod, flags, kind | retry << 7). Frame: [0]info [4]area
+    # [8]flags [12]tid^sid [16]kind [20]start scanline [24]s0 [28]path
+    # [32]lead nature [36]check Feebas first [40]retry (commit without the phase wait)
     a.label("search")
-    a.hw(0xB5F0, 0xB08A)                                   # push {r4-r7,lr}; sub sp,#40
+    a.hw(0xB5F0, 0xB08B)                                   # push {r4-r7,lr}; sub sp,#44
+    a.hw(0x09DC, 0x065B, 0x0E5B, 0x940A)                   # [40] = retry (r3 bit 7); r3 = kind
     a.hw(0x9000, 0x9101, 0x9202, 0x9304)                   # str r0-r3 -> [sp,#0/4/8/16]
     if wild.feebas is not None:
         a.hw(0x2500, 0x9804, 0x2803); a.b_cond(COND_NE, "fb_kind")
@@ -1810,11 +1875,18 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
         a.hw(0x9807, 0x2804); a.b_cond(COND_EQ, "use_s0")  # path 4: no search
     a.ldr_lit(7, "attempts", attempts)
     a.ldr_lit(4, "maxiter", attempts * WILD_MAX_ITERATION_FACTOR)
+    # A retry delivers a shiny the first search already found at the chosen odds,
+    # so it may search as long as 1/1 does.
+    a.hw(0x980A, 0x2800); a.b_cond(COND_EQ, "budget_set")
+    a.ldr_lit(7, "retry_attempts", PIDLOOP_MAX_ATTEMPTS)
+    a.ldr_lit(4, "retry_maxiter", PIDLOOP_MAX_ATTEMPTS * WILD_MAX_ITERATION_FACTOR)
+    a.label("budget_set")
     # Attempt 0 is vanilla's own attempt.
     a.ldr_lit(1, "rng", pid.rng_value)
     a.hw(0x600E, 0xA800)                                   # str r6,[r1]; add r0,sp,#0
     a.bl_label("eval")
-    a.hw(0x2801); a.b_cond(COND_NE, "use_s0")              # invalid or already shiny: vanilla
+    a.hw(0x2802); a.b_cond(COND_EQ, "s0_shiny")            # already shiny: vanilla's own
+    a.hw(0x2801); a.b_cond(COND_NE, "use_s0")              # skipped: vanilla
     a.hw(0x3F01); a.b_cond(COND_EQ, "use_s0")              # subs r7,#1 (one attempt allowed)
     a.ldr_lit(1, "rng", pid.rng_value)
     a.hw(0x680E)                                           # ldr r6,[r1] (next start)
@@ -1832,8 +1904,13 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.hw(0x3C01); a.b_cond(COND_EQ, "use_s0")              # subs r4,#1
     a.b("loop")
     a.label("use_s0")
-    a.hw(0x9E06)                                           # ldr r6,[sp,#24]
+    a.hw(0x2500, 0x9E06); a.b("phase")                     # r5 = 0 (no shiny expected); r6 = s0
+    a.label("s0_shiny")
+    a.hw(0x2501, 0x9E06); a.b("phase")
     a.label("commit")
+    a.hw(0x2501)                                           # r5 = 1: shiny expected
+    a.label("phase")
+    a.hw(0x980A, 0x2800); a.b_cond(COND_NE, "store")       # a retry runs right away
     # Restore vanilla's frame phase, then gRngValue = r6.
     a.ldr_lit(1, "vcount", REG_VCOUNT_ADDR)
     a.hw(0x9B05, 0x880A, 0x1AD2)                           # ldr r3,[sp,#20]; ldrh r2,[r1]; subs r2,r2,r3
@@ -1845,8 +1922,8 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.hw(0x880A, 0x429A); a.b_cond(COND_NE, "wait")        # ldrh r2,[r1]; cmp r2,r3
     a.label("store")
     a.ldr_lit(1, "rng", pid.rng_value)
-    a.hw(0x600E)                                           # str r6,[r1]
-    a.hw(0xB00A, 0xBCF0, 0xBC01, 0x4700)                   # add sp,#40; pop {r4-r7}; pop {r0}; bx r0
+    a.hw(0x600E, 0x1C28)                                   # str r6,[r1]; return r5
+    a.hw(0xB00B, 0xBCF0, 0xBC02, 0x4708)                   # add sp,#44; pop {r4-r7}; pop {r1}; bx r1
     a.flush_pool()
 
     if clone is not None:

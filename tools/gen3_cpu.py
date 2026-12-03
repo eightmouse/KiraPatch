@@ -19,7 +19,7 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from unicorn import UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_WRITE, UC_MODE_THUMB, Uc, UcError
+from unicorn import UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MODE_THUMB, Uc, UcError
 from unicorn.arm_const import (
     UC_ARM_REG_LR,
     UC_ARM_REG_R0,
@@ -310,6 +310,9 @@ class Gen3Cpu:
         uc.mem_map(IWRAM_BASE, IWRAM_SIZE)
         uc.mem_map(IO_BASE, IO_SIZE)
         self.uc = uc
+        self.vblank_every = 0      # 0: no interrupts (default)
+        self.vblank_phase = 0
+        self.vblanks = 0
         self._ewram_clean = bytes(EWRAM_SIZE)
         self._iwram_clean = bytes(IWRAM_SIZE)
 
@@ -370,6 +373,27 @@ class Gen3Cpu:
             randoms[0] += 1
         # Fires once per Random() call: hook only Random's first instruction.
         hooks.append(uc.hook_add(UC_HOOK_CODE, on_random, begin=self.sym.random, end=self.sym.random))
+        if self.vblank_every:
+            # Simulated display timing: `vblank_every` instructions per frame of 228
+            # scanlines, REG_VCOUNT follows it, and at scanline 160 (VBlank), if IME
+            # is on, the game's VBlankIntr calls Random() once (all five games do).
+            # The call starts at scanline `vblank_phase`.
+            uc.mem_write(0x04000208, (1).to_bytes(2, 'little'))
+            every = self.vblank_every
+            clock = [self.vblank_phase * every // 228]
+            vblank_at = 160 * every // 228
+
+            def on_tick(_uc, _addr, _size, _data):
+                clock[0] = (clock[0] + 1) % every
+                if clock[0] == vblank_at and uc.mem_read(0x04000208, 2)[0] & 1:
+                    state = int.from_bytes(uc.mem_read(self.sym.rng_value, 4), 'little')
+                    uc.mem_write(self.sym.rng_value, lcg_next(state).to_bytes(4, 'little'))
+                    self.vblanks += 1
+
+            def on_vcount(_uc, _access, _addr, _size, _value, _data):
+                uc.mem_write(0x04000006, (clock[0] * 228 // every).to_bytes(2, 'little'))
+            hooks.append(uc.hook_add(UC_HOOK_CODE, on_tick))
+            hooks.append(uc.hook_add(UC_HOOK_MEM_READ, on_vcount, begin=0x04000006, end=0x04000007))
         try:
             uc.emu_start(func | 1, RETURN_SENTINEL, count=max_instructions)
         except UcError as exc:
