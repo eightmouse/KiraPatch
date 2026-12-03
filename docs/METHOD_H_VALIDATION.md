@@ -80,6 +80,30 @@ The hook runs at the entry of `TryGenerateWildMon` and
    up to 8 runs in all. Each result is one uninterrupted run of the game's own
    code from some state; only the last one is kept.
 
+Candidates. Vanilla's own attempt comes first. Every further candidate starts
+a fixed, large odd number of RNG steps (0x0A3C9F5B, one multiply-add) after the
+previous candidate's start, instead of where the previous attempt ended. In
+3.0.0 attempts were chained from the current state, so one encounter searched a
+long stretch of the RNG sequence (about 7,000 steps at 1/64, 300,000 at 1/2).
+The RNG moves comparatively little between two encounters, so the next one
+searched mostly the same stretch: shiny streaks while a stretch held a shiny,
+long droughts after an empty one, and an overall rate well below the setting.
+The sweeps above pick an unrelated seed for every encounter, so they could not
+see it. With jumps, each encounter tests its own candidates.
+
+Real-emulator check (`tools/mgba_wild_check.py`, mGBA 0.10.5, FireRed Route 1
+grass, one encounter per frame back to back, real VBlank interrupts):
+
+| Build | Odds | Encounters | Shinies | Rate |
+|---|---|---|---|---|
+| Chained attempts (3.0.0 search, with step 4) | 1/2 | 283 | 2 | 0.7% |
+| Candidate jumps | 1/2 | 364 | 182 | 50.0% |
+| Candidate jumps | 1/64 | 14,588 | 213 | 1/68 |
+| Candidate jumps, interrupts off | 1/64 | 15,053 | 215 | 1/70 |
+
+A real playthrough at 1/2 on the chained build gave 18 shinies in 55 grass
+encounters, in streaks and droughts, in line with the above.
+
 3.0.0 did not have step 4. How much it lost depended on where in the frame the
 encounter started: with the CPU harness's simulated VBlank (one `Random()` at
 scanline 160, the scanline register following the clock), FireRed at 1/2 gave

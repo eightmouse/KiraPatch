@@ -701,6 +701,26 @@ COND_EQ, COND_NE, COND_LS, COND_PL = 0x0, 0x1, 0x9, 0x5
 
 LCG_MULTIPLIER = 0x41C64E6D
 LCG_INCREMENT = 0x6073
+
+
+def lcg_jump(steps: int) -> tuple[int, int]:
+    """(mul, add) that advance the LCG by `steps` in one multiply-add."""
+    mul, add, jm, ja = LCG_MULTIPLIER, LCG_INCREMENT, 1, 0
+    while steps:
+        if steps & 1:
+            jm, ja = (jm * mul) & 0xFFFFFFFF, (ja * mul + add) & 0xFFFFFFFF
+        add = (add * (mul + 1)) & 0xFFFFFFFF
+        mul = (mul * mul) & 0xFFFFFFFF
+        steps >>= 1
+    return jm, ja
+
+
+# Wild candidates after vanilla's own attempt start this far apart on the RNG
+# cycle. Chaining attempts one after another from the current state made the
+# search windows of consecutive encounters overlap (the RNG moves little between
+# them), so outcomes clustered: streaks after a shiny stretch, long droughts after
+# an empty one. With a large odd jump, each encounter tests its own candidates.
+WILD_CANDIDATE_JUMP = 0x0A3C9F5B
 REG_VCOUNT_ADDR = 0x04000006
 SCANLINES_PER_FRAME = 228
 # If the search drifts more than this many scanlines from where the hook
@@ -1888,21 +1908,22 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.hw(0x2802); a.b_cond(COND_EQ, "s0_shiny")            # already shiny: vanilla's own
     a.hw(0x2801); a.b_cond(COND_NE, "use_s0")              # skipped: vanilla
     a.hw(0x3F01); a.b_cond(COND_EQ, "use_s0")              # subs r7,#1 (one attempt allowed)
-    a.ldr_lit(1, "rng", pid.rng_value)
-    a.hw(0x680E)                                           # ldr r6,[r1] (next start)
+    a.label("next_candidate")                              # r6 = jump(r6)
+    jump_mul, jump_add = lcg_jump(WILD_CANDIDATE_JUMP)
+    a.ldr_lit(1, "jump_mul", jump_mul)
+    a.hw(0x434E)                                           # muls r6,r1
+    a.ldr_lit(1, "jump_add", jump_add)
+    a.hw(0x1876)                                           # adds r6,r6,r1
     a.label("loop")
     a.ldr_lit(1, "rng", pid.rng_value)
     a.hw(0x600E, 0xA800)                                   # str r6,[r1]; add r0,sp,#0
     a.bl_label("eval")
     a.hw(0x2802); a.b_cond(COND_EQ, "commit")              # shiny: commit r6
-    a.ldr_lit(1, "rng", pid.rng_value)
-    a.hw(0x680D)                                           # ldr r5,[r1] (end state)
     a.hw(0x2800); a.b_cond(COND_EQ, "uncounted")           # skipped attempt
     a.hw(0x3F01); a.b_cond(COND_EQ, "use_s0")              # subs r7,#1
     a.label("uncounted")
-    a.hw(0x1C2E)                                           # adds r6,r5,#0
     a.hw(0x3C01); a.b_cond(COND_EQ, "use_s0")              # subs r4,#1
-    a.b("loop")
+    a.b("next_candidate")
     a.label("use_s0")
     a.hw(0x2500, 0x9E06); a.b("phase")                     # r5 = 0 (no shiny expected); r6 = s0
     a.label("s0_shiny")

@@ -383,9 +383,14 @@ class Gen3Cpu:
             clock = [self.vblank_phase * every // 228]
             vblank_at = 160 * every // 228
 
+            pending = [False]
+
             def on_tick(_uc, _addr, _size, _data):
                 clock[0] = (clock[0] + 1) % every
-                if clock[0] == vblank_at and uc.mem_read(0x04000208, 2)[0] & 1:
+                if clock[0] == vblank_at:
+                    pending[0] = True              # IF.VBlank: waits while IME is off
+                if pending[0] and uc.mem_read(0x04000208, 2)[0] & 1:
+                    pending[0] = False
                     state = int.from_bytes(uc.mem_read(self.sym.rng_value, 4), 'little')
                     uc.mem_write(self.sym.rng_value, lcg_next(state).to_bytes(4, 'little'))
                     self.vblanks += 1

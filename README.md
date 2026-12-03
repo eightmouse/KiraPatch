@@ -69,7 +69,7 @@ In 3.0.0, these use their own code paths and aren't boosted yet. All of them are
 
 ## Coming in the Next Release
 Already done and tested in the repo, but not in the 3.0.0 download yet:
-- **Fix: wild shiny odds in 3.0.0 were lower than the setting, and streaky.** The game's once-a-frame interrupt could change the Pokemon after the patch had found a shiny for it, so a lot of shinies were lost, more or fewer depending on timing. Starters, gifts, legendaries and roamers were fine. The fix checks the result and retries, so wild odds now match what you pick. Re-patch from your clean ROM when 3.1.0 is out.
+- **Fix: wild shiny odds in 3.0.0 were lower than the setting, and streaky.** Two causes: encounters close together searched mostly the same stretch of the game's random numbers (so shinies came in streaks with long droughts in between), and the game's once-a-frame interrupt could spoil a shiny the patch had found. Both are fixed and checked on a real emulator: 1/2 gives 50%, 1/64 gives about 1 in 64. Starters, gifts, legendaries and roamers were fine. Re-patch from your clean ROM when 3.1.0 is out.
 - **Mass outbreaks** (Ruby/Sapphire/Emerald, the TV outbreaks like Seedot and Skitty) get boosted odds too, including with ability leads and repels. Shiny outbreak Pokemon check out legal in PKHeX.
 - **Feebas** (Route 119) gets boosted odds too, in all three Hoenn games, with any lead. The patch doesn't change how often you hook Feebas versus Carvanha; it only makes whatever you hook more likely to be shiny. Shiny Feebas check out legal in PKHeX.
 - **Unown in the Tanoby Ruins** (FireRed/LeafGreen) get boosted odds too, every letter in every chamber. Shiny Unown check out legal in PKHeX.
