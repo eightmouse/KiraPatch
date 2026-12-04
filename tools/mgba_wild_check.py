@@ -59,6 +59,10 @@ label = sys.argv[3] if len(sys.argv) > 3 else rom_path.name
 no_irq = 'noirq' in sys.argv[4:]
 mode = next((m for m in ('createmon', 'egg') if m in sys.argv[4:]), 'wild')
 dump = 'dump' in sys.argv[4:]
+# The test boots without a save, so the trainer IDs are 0, an unusual case (both
+# zero: the rate comes out a little low). Give the test trainer ordinary IDs.
+TRAINER_IDS = (0x5A3C, 0xC1E7)
+SB2_STATIC = {'AXVE': 0x02024EA4, 'AXPE': 0x02024EA4}
 data = bytearray(rom_path.read_bytes())
 CALL_CALLBACKS, TRY_GENERATE, ROUTE1, ENEMY, RNG, SB2_PTR = GAMES[bytes(data[0xAC:0xB0]).decode()]
 CREATE_MON, EGG_FN, EGG_IS_TRIGGER = OTHER[bytes(data[0xAC:0xB0]).decode()]
@@ -81,6 +85,12 @@ if no_irq:
 a.ldr_lit(0, 'rngv', RNG)
 a.hw(0x6805)                                       # r5 = gRngValue before
 result = ENEMY                                     # where the PID and OT ID end up
+code_id = bytes(data[0xAC:0xB0]).decode()
+a.ldr_lit(0, 'sb2', SB2_PTR or SB2_STATIC[code_id])
+if SB2_PTR:
+    a.hw(0x6800)                                   # ldr r0,[r0]
+a.ldr_lit(1, 'ids', TRAINER_IDS[0] | TRAINER_IDS[1] << 16)
+a.hw(0x8141, 0x0C09, 0x8181)                       # strh r1,[r0,#10] (TID); r1 >>= 16; strh r1,[r0,#12] (SID)
 if dump:                                           # stand on the route, so met locations are real
     sb1, indirect, (group, num) = LOCATION[bytes(data[0xAC:0xB0]).decode()]
     a.ldr_lit(0, 'sb1', sb1)

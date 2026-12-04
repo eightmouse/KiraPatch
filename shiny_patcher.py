@@ -617,6 +617,11 @@ class ThumbAsm:
         self.fixups.append((len(self.code), f"ldr{rd}", key))
         self.hw(0x4800 | (rd << 8))
 
+    def adr(self, rd: int, label: str) -> None:
+        """rd = address of a word-aligned label up to 1020 bytes ahead (add rd,pc,#imm)."""
+        self.fixups.append((len(self.code), f"adr{rd}", label))
+        self.hw(0xA000 | (rd << 8))
+
     def flush_pool(self) -> None:
         """Place pending literals here. Call only after an unconditional branch or return."""
         if not self.pending:
@@ -647,13 +652,13 @@ class ThumbAsm:
                 if not -1024 <= delta <= 1023:
                     raise ValueError(f"branch to {label} out of range")
                 value = 0xE000 | (delta & 0x7FF)
-            else:  # ldr rd,[pc,#imm]
+            else:  # ldr rd,[pc,#imm] / add rd,pc,#imm
                 rd = int(kind[3:])
                 base = (addr + 4) & ~3
                 offset = target - base
                 if offset < 0 or offset % 4 or offset > 1020:
                     raise ValueError(f"literal {label} out of range")
-                value = 0x4800 | (rd << 8) | (offset >> 2)
+                value = (0xA000 if kind.startswith("adr") else 0x4800) | (rd << 8) | (offset >> 2)
             self.code[pos:pos + 2] = value.to_bytes(2, "little")
         return bytes(self.code)
 
@@ -1930,7 +1935,19 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     window, stride = wild_window(attempts)
     step_mul, step_add = lcg_jump(stride)
     wrap_mul, wrap_add = lcg_jump((stride - window) & 0xFFFFFFFF)
-    a.hw(0x2500)                                           # movs r5,#0
+    # Start the pattern at an offset hashed from s0, so even encounters right
+    # after one another get unrelated candidate sets: r5 = h, r6 = advance(s0, h).
+    bits = window.bit_length() - 1
+    a.hw(0x1C30)                                           # r0 = s0
+    a.ldr_lit(1, "golden", 0x9E3779B1)
+    a.hw(0x4348, 0x0800 | ((32 - bits) << 6), 0x1C05)      # r0 = (s0 * golden) >> (32 - bits); r5 = r0
+    a.adr(2, "pow2_table")                                 # r2 = jump table for 2^k steps
+    a.label("hash_loop")
+    a.hw(0x2800); a.b_cond(COND_EQ, "next_candidate")      # no bits left
+    a.hw(0x0840); a.b_cond(0x3, "hash_skip")               # lsrs r0,#1; bcc
+    a.hw(0x6811, 0x434E, 0x6851, 0x1876)                   # r6 = r6 * table[k].mul + table[k].add
+    a.label("hash_skip")
+    a.hw(0x3208); a.b("hash_loop")                         # next table entry
     a.label("next_candidate")
     a.ldr_lit(1, "win_stride", stride)
     a.hw(0x186D)                                           # r5 += stride
@@ -1974,6 +1991,12 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.hw(0x600E, 0x1C28)                                   # str r6,[r1]; return r5
     a.hw(0xB00B, 0xBCF0, 0xBC02, 0x4708)                   # add sp,#44; pop {r4-r7}; pop {r1}; bx r1
     a.flush_pool()
+    if len(a.code) % 4:
+        a.hw(0x46C0)
+    a.label("pow2_table")                                  # (mul, add) advancing 2^k steps
+    for k in range(window.bit_length() - 1):
+        m, c = lcg_jump(1 << k)
+        a.code.extend(m.to_bytes(4, "little") + c.to_bytes(4, "little"))
 
     if clone is not None:
         _emit_clone_eval(a, data, wild, pid, clone, clone_base)

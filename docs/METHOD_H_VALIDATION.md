@@ -113,6 +113,13 @@ at 1/512 and rarer. The harness's largest commit distance is 254,364 steps at
 1/64 and 61,880 at 1/512. mGBA, back to back: FireRed 1/2 55% (375
 encounters), 1/64 1 in 66; Ruby 1/64 155 in 11,672; Emerald 1/64 1 in 70.
 
+Candidate sets also start at an offset hashed from the current state, so even
+encounters right after one another test unrelated states. The mGBA test boots
+without a save, so its trainer IDs were 0; both IDs at 0 is an unusual case where
+1/64 comes out lower (harness, 8,000 encounters: 1/73, against 1/64.5 with random
+IDs). With ordinary IDs set in the test, mGBA 1/64: FireRed 183 in 11,575,
+Ruby 161 in 10,932, Emerald 144 in 10,372 (pooled 1 in 67).
+
 Fishy (3.1.1). `tools/count_fishy.py` checks wild Pokemon dumped from the mGBA
 test with PKHeX.Core. Emerald, Route 101, 96 each, all legal: unpatched 2
 "Unable to match encounter conditions", patched 1/2 0 (49 shiny), patched 1/64
