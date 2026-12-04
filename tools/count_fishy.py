@@ -8,7 +8,7 @@ with headless PKHeX.Core.
 """
 import json, subprocess, sys
 from pathlib import Path
-RUNTIME = Path(__file__).resolve().parents[1] / 'artifacts' / 'legality_runtime_261018'
+RUNTIME = Path(__file__).resolve().parents[1] / 'artifacts' / 'legality_runtime_261202'
 from pathlib import Path
 import struct
 ORDERS = ['GAEM', 'GAME', 'GEAM', 'GEMA', 'GMAE', 'GMEA', 'AGEM', 'AGME', 'AEGM', 'AEMG', 'AMGE', 'AMEG',

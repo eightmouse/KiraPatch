@@ -271,7 +271,7 @@ Emerald at 1/1, all identical to vanilla at the committed state and legal
 (Feebas `SwarmFish50`, Carvanha Super Rod, `Method_1`). At 1/1 on a Feebas
 spot, 209 of 400 shinies are Feebas (52%), the same split as unpatched.
 
-Shiny outbreak Pokemon (`tools/check_outbreaks.py`, PKHeX.Core 26.10.18): the TV
+Shiny outbreak Pokemon (`tools/check_outbreaks.py`, PKHeX.Core 26.10.18 and 26.12.2): the TV
 outbreaks Seedot on Route 102 and Skitty on Route 116, 3 each in Ruby and
 Emerald at 1/1, all 12 shiny, identical to vanilla at the committed state,
 legal, encounter `SwarmGrass50`, `Method_1`. The Synchronize outbreak sweep's
@@ -286,14 +286,14 @@ FireRed saves checked with headless PKHeX.Core 26.3.6 and 26.10.18:
 | Patched 1/1 and 1/64 | 6 shiny | all | 1 | 2 | 3 |
 | Unpatched baseline | 5 | all | 1 | 2 | 2 |
 
-Ruby saves (patched 1/1 and 1/64), checked with PKHeX.Core 26.10.18: both
+Ruby saves (patched 1/1 and 1/64), checked with PKHeX.Core 26.10.18 and 26.12.2: both
 starters (Torchic, Mudkip) shiny, legal, Method 1; 8 wild Pokemon from Route
 101 grass, all shiny and legal (3 Method 1, 5 Method 4). An unpatched
 Sapphire save (Route 101 grass, party and PC box) gives 19 wild Pokemon:
 10 Method 1, 1 Method 2, 8 Method 4. The patched mix is in line with vanilla
 for Ruby/Sapphire too.
 
-Emerald saves, checked with PKHeX.Core 26.10.18:
+Emerald saves, checked with PKHeX.Core 26.10.18 and 26.12.2:
 
 | Save | Lead | Wild Pokemon | Legal | Method 1 | Method 2 |
 |---|---|---|---|---|---|

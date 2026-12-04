@@ -4,7 +4,7 @@ patched vs vanilla at the committed RNG state, then PKHeX on shiny catches
 (Feebas and the other Super Rod catches the same attempts can give).
 
 Needs the clean ROMs in .roms/ and the headless PKHeX runtime in
-artifacts/legality_runtime_261018 (see docs/TOOLING_BASELINE.md). The larger
+artifacts/legality_runtime_261202 (see docs/TOOLING_BASELINE.md). The larger
 sweeps (leads, other spots) run through cpu_sweep.py --wild --rod 2 --feebas 1.
 
     python tools/check_feebas.py [output-dir]
@@ -31,12 +31,10 @@ out_dir.mkdir(parents=True, exist_ok=True)
 
 
 def trainer_ids(pick: random.Random) -> tuple[int, int]:
-    """TID/SID as RS draw them (Random32 from a 16-bit seed), so PKHeX accepts the IDs."""
-    state = pick.getrandbits(16)
-    state = (state * LCG_MUL + LCG_ADD) & 0xFFFFFFFF
-    tid = state >> 16
-    state = (state * LCG_MUL + LCG_ADD) & 0xFFFFFFFF
-    return tid, state >> 16
+    """A real trainer ID pair (from a Ruby save made in play). PKHeX 26.12 checks
+    that Ruby/Sapphire IDs come from the game's own ID generation, which made-up
+    pairs fail; FireRed/LeafGreen and Emerald accept them too."""
+    return 47454, 9243
 
 
 for game, rom_name in GAMES:
@@ -63,8 +61,9 @@ for game, rom_name in GAMES:
         f = out_dir / f'{game}_route119_{mon.species}_{i}.pk3'
         f.write_bytes(mon.raw[:PARTY_MON_SIZE])
         res = f.with_suffix('.json')
+        res.unlink(missing_ok=True)  # the checker does not overwrite an old report
         subprocess.run([sys.executable, str(ROOT / 'tools/pkhex_headless.py'), 'check', '--runtime',
-                        str(ROOT / 'artifacts/legality_runtime_261018'), '--game', game, '--file', str(f),
+                        str(ROOT / 'artifacts/legality_runtime_261202'), '--game', game, '--file', str(f),
                         '--output', str(res)], capture_output=True)
         r = json.load(open(res))['results'][0]
         rep = r['report'].splitlines()

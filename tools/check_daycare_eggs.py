@@ -7,7 +7,7 @@ Random2 high half seeded from gMain.vblankCounter2, Everstone loop), then
 SetInitialEggData builds the egg from the stored PID.
 
 Needs the clean ROMs in .roms/ and the headless PKHeX runtime in
-artifacts/legality_runtime_261018 (see docs/TOOLING_BASELINE.md).
+artifacts/legality_runtime_261202 (see docs/TOOLING_BASELINE.md).
 
     python tools/check_daycare_eggs.py [output-dir]
 """
@@ -48,11 +48,10 @@ out_dir.mkdir(parents=True, exist_ok=True)
 
 
 def trainer_ids(pick: random.Random) -> tuple[int, int]:
-    state = pick.getrandbits(16)
-    state = (state * LCG_MUL + LCG_ADD) & 0xFFFFFFFF
-    tid = state >> 16
-    state = (state * LCG_MUL + LCG_ADD) & 0xFFFFFFFF
-    return tid, state >> 16
+    """A real trainer ID pair (from a Ruby save made in play). PKHeX 26.12 checks
+    that Ruby/Sapphire IDs come from the game's own ID generation, which made-up
+    pairs fail; FireRed/LeafGreen and Emerald accept them too."""
+    return 47454, 9243
 
 
 def give_item(box: bytes, item: int) -> bytes:
@@ -147,8 +146,9 @@ for case in CASES:
             print(f'{game:9s}{label} 1/{odds:<3d} eggs {n}, shiny {shiny}, mismatches vs vanilla at the committed state {bad}')
     for f in sorted(out_dir.glob(f'{game}_daycare_egg*.pk3')):
         res = f.with_suffix('.json')
+        res.unlink(missing_ok=True)  # the checker does not overwrite an old report
         subprocess.run([sys.executable, str(ROOT / 'tools/pkhex_headless.py'), 'check', '--runtime',
-                        str(ROOT / 'artifacts/legality_runtime_261018'), '--game', game, '--file', str(f),
+                        str(ROOT / 'artifacts/legality_runtime_261202'), '--game', game, '--file', str(f),
                         '--output', str(res)], capture_output=True)
         r = json.load(open(res))['results'][0]
         rep = r['report'].splitlines()

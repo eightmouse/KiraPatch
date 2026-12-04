@@ -2,7 +2,7 @@
 """Roamers: the game's own creation + met-time rebuild, patched vs vanilla, then PKHeX.
 
 Needs the clean ROMs in .roms/ and the headless PKHeX runtime in
-artifacts/legality_runtime_261018 (see docs/TOOLING_BASELINE.md).
+artifacts/legality_runtime_261202 (see docs/TOOLING_BASELINE.md).
 
     python tools/check_roamers.py [output-dir]
 """
@@ -69,8 +69,9 @@ for game, rom_name, init, arg, instance, sb1, location in CASES:
               f'mismatches vs vanilla-at-later-seed {bad}')
     for f in sorted(out_dir.glob(f'{game}_roamer_*.pk3')):
         res = f.with_suffix('.json')
+        res.unlink(missing_ok=True)  # the checker does not overwrite an old report
         subprocess.run([sys.executable, str(ROOT / 'tools/pkhex_headless.py'), 'check', '--runtime',
-                        str(ROOT / 'artifacts/legality_runtime_261018'), '--game', game, '--file', str(f),
+                        str(ROOT / 'artifacts/legality_runtime_261202'), '--game', game, '--file', str(f),
                         '--output', str(res)], capture_output=True)
         r = json.load(open(res))['results'][0]
         rep = r['report'].splitlines()
