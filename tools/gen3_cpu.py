@@ -475,6 +475,7 @@ class Gen3Cpu:
             base = sb1 + self.sym.outbreak_species_offset
             self.write(base, struct.pack('<H', outbreak[0]))
             self.write(base + 4, bytes([outbreak[1]]))
+            self.write(base + 0x11, bytes([50]))          # outbreakPokemonProbability
             moves = tuple(outbreak[2]) if len(outbreak) > 2 else (33, 45)  # default Tackle, Growl
             self.write(base + 8, struct.pack('<4H', *(moves + (0,) * (4 - len(moves)))))
         if map_num is not None:  # gSaveBlock1Ptr->location.mapNum (Unown chambers use it)

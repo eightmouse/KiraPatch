@@ -52,6 +52,8 @@ for game, rom_name, flags in GAMES:
     for species, level, moves, map_num, label in OUTBREAKS:
         for i in range(3):
             seed = pick.getrandbits(32)
+            while (seed >> 16) % 100 >= 50:   # the game only gets here after the 50% outbreak roll
+                seed = pick.getrandbits(32)
             tid, sid = trainer_ids(pick)
             where = dict(tid=tid, sid=sid, flags=flags, outbreak=(species, level, moves),
                          ram_writes=((sb1 + 4, bytes([0, map_num])), (ot_at, OT_NAME)))

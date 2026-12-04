@@ -367,6 +367,8 @@ def sweep_wild(patched: Gen3Cpu, vanilla: Gen3Cpu, plan, seeds: int, rng_seed: i
     started = time.perf_counter()
     for i in range(seeds):
         seed = picker.getrandbits(32)
+        while outbreak and (seed >> 16) % 100 >= 50:
+            seed = picker.getrandbits(32)    # the game only gets here after the 50% outbreak roll
         tid, sid = picker.getrandbits(16), picker.getrandbits(16)
         flags = i % 2 if rod is None else 0
         if flags_override is not None and rod is None:

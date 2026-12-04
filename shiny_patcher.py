@@ -1346,6 +1346,8 @@ def _emit_clone_eval(a: "ThumbAsm", data: bytearray, wild: WildSites, pid: PidLo
     a.ldr_lit(0, "ime", REG_IME_ADDR)
     a.hw(0x8801, 0x9100, 0x2100, 0x8001)                   # save IME; IME = 0
     a.hw(0x9701)                                           # str r7,[sp,#4]
+    if wild.outbreak is not None:
+        _emit_outbreak_roll_check(a, data, wild, pid)
     fb = wild.feebas
     if fb is not None:
         # The game's own CheckFeebas and level roll (Hustle and co. included);
@@ -1519,6 +1521,35 @@ def _outbreak_site(data: bytearray, entries: list[tuple[int, list[int]]], repel:
     """SetUpMassOutbreakEncounter: the CreateWildMon caller whose only call before it is the repel check."""
     found = [st for st, t in entries if t == [repel]]
     return found[0] if len(found) == 1 else None
+
+
+def _emit_outbreak_roll_check(a: "ThumbAsm", data: bytearray, wild: WildSites, pid: PidLoopSite) -> None:
+    """For an outbreak attempt (frame kind 2, r7 = frame): the game reaches
+    SetUpMassOutbreakEncounter only after DoMassOutbreakEncounterTest rolled
+    Random() % 100 < outbreakPokemonProbability. That roll produced the start
+    state, so its value is state >> 16. A candidate whose roll would have failed
+    is not a state the game could set up an outbreak from: skip it.
+    Clobbers r0-r3."""
+    a.hw(0x6938, 0x2802); a.b_cond(COND_NE, "ob_roll_ok")  # ldr r0,[r7,#16]; outbreak?
+    ops = _outbreak_level_code(data, wild.outbreak, wild.repel)
+    if ops[-1] != ("hw", 0x7800):
+        raise ValueError("wild: outbreak level load does not end in ldrb r0,[r0]")
+    for n, op in enumerate(ops[:-1]):                      # r0 = &outbreakPokemonLevel
+        if op[0] == "lit":
+            a.ldr_lit(op[1], f"obroll{n}", op[2])
+        else:
+            a.hw(op[1])
+    a.hw(0x7B40, 0x1C02)                                   # r2 = outbreakPokemonProbability (level + 13)
+    a.ldr_lit(1, "rng", pid.rng_value)
+    a.hw(0x6809, 0x0C09)                                   # r1 = state >> 16 (the roll's Random())
+    a.ldr_lit(0, "k5242", 5242)
+    a.hw(0x4348, 0x0CC0, 0x2364, 0x4358, 0x1A09)           # r1 -= ((r1 * 5242) >> 19) * 100
+    a.hw(0x2964); a.b_cond(0x3, "ob_roll_mod")             # cmp r1,#100; blo
+    a.hw(0x3964)                                           # subs r1,#100
+    a.label("ob_roll_mod")
+    a.hw(0x4291); a.b_cond(0x3, "ob_roll_ok")              # cmp r1,r2; blo: the roll says outbreak
+    a.b("skip")
+    a.label("ob_roll_ok")
 
 
 def _outbreak_level_code(data: bytearray, outbreak: int, repel: int) -> list[tuple]:
@@ -1927,6 +1958,8 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.ldr_lit(0, "ime", REG_IME_ADDR)
     a.hw(0x8801, 0x9100, 0x2100, 0x8001)                   # save IME; IME = 0
     a.hw(0x9701)                                           # str r7,[sp,#4]
+    if wild.outbreak is not None:
+        _emit_outbreak_roll_check(a, data, wild, pid)
     if wild.feebas is not None:
         # The game's own CheckFeebas; on TRUE its own level roll, then CreateWildMon's
         # nature and PID. On FALSE the attempt goes on as a normal catch.
