@@ -104,6 +104,24 @@ grass, one encounter per frame back to back, real VBlank interrupts):
 A real playthrough at 1/2 on the chained build gave 18 shinies in 55 grass
 encounters, in streaks and droughts, in line with the above.
 
+Window (3.1.1). A candidate anywhere on the 2^32 cycle can trace back to an
+implausible number of RNG steps after boot, which an RNG researcher could see in
+Emerald (it restarts its RNG at 0 on every boot). Candidates now sit at
+(i * stride) mod window ahead of the current state, with a golden-ratio stride
+and a window sized to the odds (`wild_window`): 262,144 steps at 1/64, 65,536
+at 1/512 and rarer. The harness's largest commit distance is 254,364 steps at
+1/64 and 61,880 at 1/512. mGBA, back to back: FireRed 1/2 55% (375
+encounters), 1/64 1 in 66; Ruby 1/64 155 in 11,672; Emerald 1/64 1 in 70.
+
+Fishy (3.1.1). `tools/count_fishy.py` checks wild Pokemon dumped from the mGBA
+test with PKHeX.Core. Emerald, Route 101, 96 each, all legal: unpatched 2
+"Unable to match encounter conditions", patched 1/2 0 (49 shiny), patched 1/64
+2. The test starts encounters at every point in the frame, so VBlank sometimes
+lands between the early rolls; unpatched Emerald shows it as often. Outbreaks:
+candidates whose 50% outbreak roll would fail are skipped; 40 shiny outbreak
+Pokemon gave 0 Fishy in Emerald and 6 in Ruby, where unpatched Ruby outbreaks
+give 8 of 40 (PKHeX's RS swarm model).
+
 3.0.0 did not have step 4. How much it lost depended on where in the frame the
 encounter started: with the CPU harness's simulated VBlank (one `Random()` at
 scanline 160, the scanline register following the clock), FireRed at 1/2 gave

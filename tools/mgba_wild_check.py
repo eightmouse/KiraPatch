@@ -41,6 +41,15 @@ OTHER = {
     'AXPE': (0x03A798, 0x04211C, False),
     'BPEE': (0x067B4C, 0x070114, True),
 }
+# save block 1 (pointer or static address), is it a pointer, (map group, map number) of the grass route
+LOCATION = {
+    'BPRE': (0x03005008, True, (3, 19)),      # Route 1
+    'AXVE': (0x02025734, False, (0, 16)),     # Route 101
+    'AXPE': (0x02025734, False, (0, 16)),
+    'BPEE': (0x03005D8C, True, (0, 16)),
+}
+DUMP = 0x0203F000             # with 'dump': the last DUMP_SLOTS Pokemon, 100 bytes each
+DUMP_SLOTS = 24
 DAYCARE = 0x0203FA00          # a zeroed daycare for the egg mode (no Everstone)
 SCRATCH = 0x0203FF00          # [0] encounters, [4] shiny, [8] scanline, [12] magic
 STEP = 37                     # scanlines between encounters (coprime with 160)
@@ -49,6 +58,7 @@ rom_path, seconds = Path(sys.argv[1]), float(sys.argv[2])
 label = sys.argv[3] if len(sys.argv) > 3 else rom_path.name
 no_irq = 'noirq' in sys.argv[4:]
 mode = next((m for m in ('createmon', 'egg') if m in sys.argv[4:]), 'wild')
+dump = 'dump' in sys.argv[4:]
 data = bytearray(rom_path.read_bytes())
 CALL_CALLBACKS, TRY_GENERATE, ROUTE1, ENEMY, RNG, SB2_PTR = GAMES[bytes(data[0xAC:0xB0]).decode()]
 CREATE_MON, EGG_FN, EGG_IS_TRIGGER = OTHER[bytes(data[0xAC:0xB0]).decode()]
@@ -71,6 +81,12 @@ if no_irq:
 a.ldr_lit(0, 'rngv', RNG)
 a.hw(0x6805)                                       # r5 = gRngValue before
 result = ENEMY                                     # where the PID and OT ID end up
+if dump:                                           # stand on the route, so met locations are real
+    sb1, indirect, (group, num) = LOCATION[bytes(data[0xAC:0xB0]).decode()]
+    a.ldr_lit(0, 'sb1', sb1)
+    if indirect:
+        a.hw(0x6800)
+    a.hw(0x2100 | group, 0x7101, 0x2100 | num, 0x7141)     # location.mapGroup / mapNum
 if mode == 'wild':
     a.ldr_lit(0, 'table', ROUTE1)
     a.hw(0x2100, 0x2200)                           # area 0, flags 0
@@ -103,6 +119,21 @@ a.ldr_lit(1, 'enemy', result)
 a.hw(0x6125, 0x680A, 0x6162, 0x684B, 0x61A3)       # [16] = seed, [20] = pid, [24] = otid
 a.hw(0x680A, 0x684B, 0x405A, 0x0C13, 0x0412, 0x0C12, 0x405A)   # r2 = shiny value
 a.hw(0x6820, 0x3001, 0x6020)                       # encounters++
+if dump:                                           # copy gEnemyParty[0] into the ring
+    a.hw(0x6B20, 0x2264, 0x4342)                   # r0 = [scratch+48] (slot); r2 = slot * 100
+    a.ldr_lit(3, 'dump', DUMP)
+    a.hw(0x189B)                                   # r3 = dump + slot * 100
+    a.hw(0x3001, 0x2800 | DUMP_SLOTS)
+    a.b_cond(0x3, 'slot_ok')
+    a.hw(0x2000)
+    a.label('slot_ok')
+    a.hw(0x6320)                                   # [scratch+48] = next slot
+    a.ldr_lit(1, 'enemy2', ENEMY)
+    a.hw(0x2219)                                   # 25 words
+    a.label('copy')
+    a.hw(0xC901, 0xC301, 0x3A01); a.b_cond(0x1, 'copy')    # ldmia r1!,{r0}; stmia r3!,{r0}
+    a.ldr_lit(1, 'enemy', result)
+    a.hw(0x680A, 0x684B, 0x405A, 0x0C13, 0x0412, 0x0C12, 0x405A)   # recompute r2 = shiny value
 a.hw(0x2A07); a.b_cond(0x8, 'not')                 # bhi
 a.hw(0x6860, 0x3001, 0x6060)                       # shiny++
 a.label('not')
@@ -177,6 +208,13 @@ try:
     pc, lr, sp_ = (int.from_bytes(regs[i * 4:i * 4 + 4], 'little') for i in (15, 14, 13))
     if '--where' in sys.argv:
         print(f'stopped at pc 0x{pc:08X} lr 0x{lr:08X} sp 0x{sp_:08X}')
+    if dump:
+        mons = b''.join(g.read(DUMP + i * 100, 100) for i in range(DUMP_SLOTS))
+        out = work / f'{label}_dump'
+        out.mkdir(exist_ok=True)
+        for i in range(DUMP_SLOTS):
+            (out / f'mon_{i:02d}.pk3').write_bytes(mons[i * 100:(i + 1) * 100])
+        print(f'dumped {DUMP_SLOTS} Pokemon to {out}')
     raw = g.read(SCRATCH, 16)
     enc, shiny, line, magic = (int.from_bytes(raw[i:i + 4], 'little') for i in range(0, 16, 4))
     if '--where' in sys.argv:

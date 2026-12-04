@@ -682,6 +682,21 @@ def lcg_jump(steps: int) -> tuple[int, int]:
 # them), so outcomes clustered: streaks after a shiny stretch, long droughts after
 # an empty one. With a large odd jump, each encounter tests its own candidates.
 WILD_CANDIDATE_JUMP = 0x0A3C9F5B
+
+
+def wild_window(attempts: int) -> tuple[int, int]:
+    """(window, stride) for wild candidates. Candidates sit at offsets
+    (i * stride) mod window ahead of the current state: spread out, so two
+    encounters close together test different states, yet never far ahead. A wild
+    Pokemon then traces back to a plausible number of RNG steps after boot
+    (Emerald restarts its RNG at 0 on every boot), not to an arbitrary point on
+    the 2^32 cycle. The window grows with the number of candidates so their
+    coverage overlaps little: about 260,000 steps at 1/64, 65,536 at rarer odds."""
+    window = 1 << 16
+    while window < attempts * 1024 and window < 1 << 24:
+        window <<= 1
+    stride = int(window * 0.6180339887) | 1                # golden-ratio stride: even spread
+    return window, stride
 REG_VCOUNT_ADDR = 0x04000006
 SCANLINES_PER_FRAME = 228
 # If the search drifts more than this many scanlines from where the hook
@@ -1911,12 +1926,27 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     a.hw(0x2802); a.b_cond(COND_EQ, "s0_shiny")            # already shiny: vanilla's own
     a.hw(0x2801); a.b_cond(COND_NE, "use_s0")              # skipped: vanilla
     a.hw(0x3F01); a.b_cond(COND_EQ, "use_s0")              # subs r7,#1 (one attempt allowed)
-    a.label("next_candidate")                              # r6 = jump(r6)
-    jump_mul, jump_add = lcg_jump(WILD_CANDIDATE_JUMP)
-    a.ldr_lit(1, "jump_mul", jump_mul)
-    a.hw(0x434E)                                           # muls r6,r1
-    a.ldr_lit(1, "jump_add", jump_add)
-    a.hw(0x1876)                                           # adds r6,r6,r1
+    # Candidates at s0 + (i * stride) mod window: r5 = current offset, r6 = state.
+    window, stride = wild_window(attempts)
+    step_mul, step_add = lcg_jump(stride)
+    wrap_mul, wrap_add = lcg_jump((stride - window) & 0xFFFFFFFF)
+    a.hw(0x2500)                                           # movs r5,#0
+    a.label("next_candidate")
+    a.ldr_lit(1, "win_stride", stride)
+    a.hw(0x186D)                                           # r5 += stride
+    a.ldr_lit(1, "win_size", window)
+    a.hw(0x428D); a.b_cond(0x3, "no_wrap")                 # cmp r5,window; blo
+    a.hw(0x1A6D)                                           # r5 -= window
+    a.ldr_lit(1, "wrap_mul", wrap_mul)
+    a.hw(0x434E)                                           # r6 = advance(r6, stride - window)
+    a.ldr_lit(1, "wrap_add", wrap_add)
+    a.hw(0x1876)
+    a.b("loop")
+    a.label("no_wrap")
+    a.ldr_lit(1, "step_mul", step_mul)
+    a.hw(0x434E)                                           # r6 = advance(r6, stride)
+    a.ldr_lit(1, "step_add", step_add)
+    a.hw(0x1876)
     a.label("loop")
     a.ldr_lit(1, "rng", pid.rng_value)
     a.hw(0x600E, 0xA800)                                   # str r6,[r1]; add r0,sp,#0
