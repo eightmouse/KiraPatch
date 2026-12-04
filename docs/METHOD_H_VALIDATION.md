@@ -120,6 +120,25 @@ without a save, so its trainer IDs were 0; both IDs at 0 is an unusual case wher
 IDs). With ordinary IDs set in the test, mGBA 1/64: FireRed 183 in 11,575,
 Ruby 161 in 10,932, Emerald 144 in 10,372 (pooled 1 in 67).
 
+Rare odds (1/512, mGBA, ordinary trainer IDs, about 50,000 encounters each).
+The test trainer's own unpatched wild shiny chance is 1 in 8,430 (a PID pair's
+shiny chance depends slightly on the trainer IDs; averaged over all IDs it is
+1 in 8,192), so 1/512 should come out near 1 in 527 for it:
+
+| Game | Encounters | Shinies | Rate |
+|---|---|---|---|
+| FireRed | 48,520 | 85 | 1 in 571 |
+| Ruby | 54,986 | 102 | 1 in 539 |
+| Emerald | 46,167 | 67 | 1 in 689 |
+
+Open: Emerald comes out about 12% low in the mGBA test (1/64: 1 in 74 with
+interrupts, 1 in 78 without, against 1 in 66 expected), while the harness gives
+1 in 66 for the same trainer both back to back and from random seeds, and its
+dry run is exact (one run of the game's code per encounter). The mGBA test boots
+into a test loop without a save, the title screen or a party; whether that
+setup differs from a real Emerald game is not settled yet. FireRed and Ruby
+match in both.
+
 Fishy (3.1.1). `tools/count_fishy.py` checks wild Pokemon dumped from the mGBA
 test with PKHeX.Core. Emerald, Route 101, 96 each, all legal: unpatched 2
 "Unable to match encounter conditions", patched 1/2 0 (49 shiny), patched 1/64
