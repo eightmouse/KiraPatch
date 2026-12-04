@@ -50,6 +50,7 @@ LOCATION = {
 }
 DUMP = 0x0203F000             # with 'dump': the last DUMP_SLOTS Pokemon, 100 bytes each
 DUMP_SLOTS = 24
+SEEDS = DUMP + DUMP_SLOTS * 100   # gRngValue before each dumped encounter
 DAYCARE = 0x0203FA00          # a zeroed daycare for the egg mode (no Everstone)
 SCRATCH = 0x0203FF00          # [0] encounters, [4] shiny, [8] scanline, [12] magic
 STEP = 37                     # scanlines between encounters (coprime with 160)
@@ -130,7 +131,10 @@ a.hw(0x6125, 0x680A, 0x6162, 0x684B, 0x61A3)       # [16] = seed, [20] = pid, [2
 a.hw(0x680A, 0x684B, 0x405A, 0x0C13, 0x0412, 0x0C12, 0x405A)   # r2 = shiny value
 a.hw(0x6820, 0x3001, 0x6020)                       # encounters++
 if dump:                                           # copy gEnemyParty[0] into the ring
-    a.hw(0x6B20, 0x2264, 0x4342)                   # r0 = [scratch+48] (slot); r2 = slot * 100
+    a.hw(0x6B20)                                   # r0 = [scratch+48] (slot)
+    a.ldr_lit(3, 'seeds', SEEDS)
+    a.hw(0x0081, 0x18C9, 0x600D)                   # seeds[slot] = r5 (gRngValue before)
+    a.hw(0x2264, 0x4342)                           # r2 = slot * 100
     a.ldr_lit(3, 'dump', DUMP)
     a.hw(0x189B)                                   # r3 = dump + slot * 100
     a.hw(0x3001, 0x2800 | DUMP_SLOTS)
@@ -222,8 +226,11 @@ try:
         mons = b''.join(g.read(DUMP + i * 100, 100) for i in range(DUMP_SLOTS))
         out = work / f'{label}_dump'
         out.mkdir(exist_ok=True)
+        seeds = g.read(SEEDS, DUMP_SLOTS * 4)
         for i in range(DUMP_SLOTS):
             (out / f'mon_{i:02d}.pk3').write_bytes(mons[i * 100:(i + 1) * 100])
+        (out / 'seeds.txt').write_text(' '.join(f'{int.from_bytes(seeds[i * 4:i * 4 + 4], "little"):08X}'
+                                                for i in range(DUMP_SLOTS)))
         print(f'dumped {DUMP_SLOTS} Pokemon to {out}')
     raw = g.read(SCRATCH, 16)
     enc, shiny, line, magic = (int.from_bytes(raw[i:i + 4], 'little') for i in range(0, 16, 4))

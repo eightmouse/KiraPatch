@@ -702,6 +702,17 @@ def wild_window(attempts: int) -> tuple[int, int]:
         window <<= 1
     stride = int(window * 0.6180339887) | 1                # golden-ratio stride: even spread
     return window, stride
+
+
+def wild_span(window: int) -> int:
+    """Where the window may sit: at a hashed position within this many steps ahead.
+    A fixed window right at the current state makes encounters close together
+    search the same window again and again; how many shiny-able PID pairs a window
+    holds varies by chance, and failing keeps you in a poor window while finding
+    a shiny moves you on, so the average rate dropped (about 20% at 1/512 when
+    encounters came back to back). Windows at unrelated places in a span at least
+    16 times larger remove that."""
+    return max(window * 16, 1 << 22)
 REG_VCOUNT_ADDR = 0x04000006
 SCANLINES_PER_FRAME = 228
 # If the search drifts more than this many scanlines from where the hook
@@ -1935,12 +1946,13 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     window, stride = wild_window(attempts)
     step_mul, step_add = lcg_jump(stride)
     wrap_mul, wrap_add = lcg_jump((stride - window) & 0xFFFFFFFF)
-    # Start the pattern at an offset hashed from s0, so even encounters right
-    # after one another get unrelated candidate sets: r5 = h, r6 = advance(s0, h).
-    bits = window.bit_length() - 1
+    # Put the window at a position hashed from s0 within the span, so even
+    # encounters right after one another search unrelated windows:
+    # r6 = advance(s0, h), r5 = 0 (offset within the window).
+    bits = wild_span(window).bit_length() - 1
     a.hw(0x1C30)                                           # r0 = s0
     a.ldr_lit(1, "golden", 0x9E3779B1)
-    a.hw(0x4348, 0x0800 | ((32 - bits) << 6), 0x1C05)      # r0 = (s0 * golden) >> (32 - bits); r5 = r0
+    a.hw(0x4348, 0x0800 | ((32 - bits) << 6), 0x2500)      # r0 = (s0 * golden) >> (32 - bits); r5 = 0
     a.adr(2, "pow2_table")                                 # r2 = jump table for 2^k steps
     a.label("hash_loop")
     a.hw(0x2800); a.b_cond(COND_EQ, "next_candidate")      # no bits left
@@ -1994,7 +2006,7 @@ def build_wild_hook(cave: int, data: bytearray, wild: WildSites, pid: PidLoopSit
     if len(a.code) % 4:
         a.hw(0x46C0)
     a.label("pow2_table")                                  # (mul, add) advancing 2^k steps
-    for k in range(window.bit_length() - 1):
+    for k in range(wild_span(window).bit_length() - 1):
         m, c = lcg_jump(1 << k)
         a.code.extend(m.to_bytes(4, "little") + c.to_bytes(4, "little"))
 

@@ -131,13 +131,29 @@ shiny chance depends slightly on the trainer IDs; averaged over all IDs it is
 | Ruby | 54,986 | 102 | 1 in 539 |
 | Emerald | 46,167 | 67 | 1 in 689 |
 
-Open: Emerald comes out about 12% low in the mGBA test (1/64: 1 in 74 with
+Resolved in 3.1.2 (see "Window position" below). Before that: Emerald came out about 12% low in the mGBA test (1/64: 1 in 74 with
 interrupts, 1 in 78 without, against 1 in 66 expected), while the harness gives
 1 in 66 for the same trainer both back to back and from random seeds, and its
 dry run is exact (one run of the game's code per encounter). The mGBA test boots
 into a test loop without a save, the title screen or a party; whether that
 setup differs from a real Emerald game is not settled yet. FireRed and Ruby
 match in both.
+
+Window position (3.1.2). A window right at the current state has an
+inspection-paradox problem. How many shiny-able PID pairs a window holds varies
+by chance (about 16 on average at 1/64, 4 at 1/512). Encounters close together
+search almost the same window; failing keeps the RNG where it is, so a poor
+window gets searched over and over, while a rich one is left after the first
+shiny. The average rate drops, more at rarer odds. Random-seed sweeps cannot see
+it; encounters back to back can (harness, 1/64: 1 in 83 and 1 in 133 chained
+against 1 in 64.5 from random seeds; mGBA from a real Emerald save at 1/512:
+1 in 689 against 1 in 516 expected). The window now sits at a position hashed
+from the current state within a span of max(16 x window, 4,194,304) steps
+(`wild_span`), so even back-to-back encounters search unrelated windows:
+harness chained 1 in 70, random 1 in 74 (1 in 66 expected); mGBA from the real
+Emerald save, 1/512: 112 in 57,653 = 1 in 515 (516 expected), 1/64: 239 in
+16,897 = 1 in 71 (64.4 expected). Largest commit distance in the sweeps:
+4,354,287 steps at 1/64 and rarer.
 
 Fishy (3.1.1). `tools/count_fishy.py` checks wild Pokemon dumped from the mGBA
 test with PKHeX.Core. Emerald, Route 101, 96 each, all legal: unpatched 2

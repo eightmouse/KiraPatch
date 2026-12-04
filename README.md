@@ -9,6 +9,8 @@
 Higher shiny odds for Gen 3 Pokemon games, with real shinies that match what the game itself can produce.
 
 > [!NOTE]
+> **3.1.2** fixes wild shiny odds coming out lower than the setting when encounters are close together (worst at rare odds). Re-patch from your clean ROM. Measured on a real emulator from a real Emerald save: 1/512 gives 1 in 515.
+>
 > **3.1.1** makes shinies even harder to tell apart from the unpatched game (daycare eggs no longer come in streaks, outbreak and wild shinies line up with the game's own rolls and timing) and removes the old threshold mode. See [What's New](#whats-new-in-310).
 >
 > **3.1.0** fixed wild shiny odds (in 3.0.0 they were lower than the setting and came in streaks) and now covers every way the games create a Pokemon: mass outbreaks, Feebas, Tanoby Unown and daycare eggs too. Coming from 3.0.0? Re-patch from your clean ROM; see [What's New in 3.1.0](#whats-new-in-310).
@@ -47,7 +49,7 @@ On legality, here is what has been tested:
 | Over a million generated Pokemon across all five games, compared with the unpatched game | Every one matches what the unpatched game produces from the corresponding random state |
 | Real playthroughs on FireRed, LeafGreen, Ruby and Emerald, checked with PKHeX (including 26.10.18) | Every shiny starter and wild Pokemon legal |
 | Wild Pokemon caught on unpatched FireRed, Sapphire and Emerald | Same mix of PID types (Method 1/2/4) as the patched games |
-| Wild shiny rate on a real emulator (mGBA), FireRed, Ruby and Emerald | Matches the setting: about 50% at 1/2, about 1 in 64 at 1/64 |
+| Wild shiny rate on a real emulator (mGBA), FireRed, Ruby and Emerald | Matches the setting: about 50% at 1/2, about 1 in 64 at 1/64; from a real Emerald save, 1 in 515 at 1/512 |
 | Shiny outbreak Pokemon, Feebas and Tanoby Unown, checked with PKHeX | All legal |
 
 One known difference: the bytes after a nickname's end marker are leftover stack contents. They vary in the unpatched game too, and can differ after patching. Everything else matches.
@@ -66,6 +68,8 @@ Any odds from `1/1` to `1/8192` (the base game) work, without freezes.
 In Emerald, a Cute Charm, Static, Magnet Pull, Keen Eye or Intimidate lead (or an active repel, or the Safari Zone) takes the exact path through the game's own code. That's about a quarter of a second per wild encounter at `1/64`, and noticeably longer at very low odds.
 
 ## What's New in 3.1.0
+**3.1.2:** wild shiny odds now hold even when encounters come close together (3.1.1 searched the same nearby stretch of random numbers again and again, which lowered the rate, most at rare odds). Notes: [RELEASE_NOTES_3.1.2.md](docs/RELEASE_NOTES_3.1.2.md).
+
 **3.1.1:** daycare eggs no longer come in streaks when picked up close together; outbreak shinies always follow a passing "outbreak" roll, as in the unpatched game; wild shinies come from a short, realistic distance ahead in the game's random numbers (an Emerald RNG expert can't date them to an implausible play time); the old threshold mode is gone. A shiny daycare egg hatched in a real FireRed playthrough checks out legal in PKHeX 26.12.2. Notes: [RELEASE_NOTES_3.1.1.md](docs/RELEASE_NOTES_3.1.1.md).
 
 - **Fixed: wild shiny odds.** In 3.0.0 they were lower than the setting you picked and came in streaks with long dry spells. Two causes: encounters close together searched mostly the same stretch of the game's random numbers, and the game's once-a-frame interrupt could spoil a shiny the patch had found. Both are fixed and measured on a real emulator: 1/2 gives about 50% and 1/64 about 1 in 64 in FireRed, Ruby and Emerald. Shinies from 3.0.0 were always legal, and starters, gifts and legendaries were never affected.
