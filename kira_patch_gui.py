@@ -26,7 +26,7 @@ from webview.dom import DOMEventHandler
 
 import shiny_patcher as sp
 
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.1.1"
 ISSUES_URL = "https://github.com/eightmouse/KiraPatch/issues/new"
 PATCH_MODE = "auto"
 MAX_ROM_BYTES = 32 * 1024 * 1024

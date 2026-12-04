@@ -177,8 +177,10 @@ leaves the state past everything it tried, so the next one starts fresh.
 PKHeX recognizes the shiny eggs (no PID or IV complaints; Gen 3 egg PIDs have
 no checkable correlation) but flags the egg nickname's trailing bytes. An
 unpatched egg built the same way in the harness gets the identical flag, so it
-comes from the harness's memory, not the patch. A hatched egg from real
-gameplay is still to be checked.
+comes from the harness's memory, not the patch. A real playthrough
+confirms it: in a patched FireRed (3.1.0) a Ditto + Bulbasaur pair gave a
+shiny egg that hatched into a shiny Bulbasaur, legal with no notes on
+PKHeX.Core 26.12.2 (the second, unhatched egg is legal too).
 
 ## Still open
 

@@ -331,7 +331,7 @@ the encounter at vanilla's point in the frame. The samples are small.
 
 ## Still open
 
-- Mass outbreaks, Feebas and Tanoby Unown have harness sweeps and PKHeX checks,
-  but no gameplay check yet.
+- Mass outbreaks, Feebas and Tanoby Unown have harness, mGBA and PKHeX checks,
+  but no playthrough check yet.
 - Rock Smash and Sweet Scent go through `TryGenerateWildMon` and are covered
   by the same hook, but have no dedicated sweep.
