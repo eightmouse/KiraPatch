@@ -23,7 +23,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tools'))
 import shiny_patcher as sp  # noqa: E402
+from gen3_cpu import SYMBOLS  # noqa: E402
 
 MGBA = ROOT / 'tools/mGBA-0.10.5-win64/mGBA.exe'
 # game code: CallCallbacks, TryGenerateWildMon, grass table, gEnemyParty, gRngValue,
@@ -44,6 +46,7 @@ OTHER = {
 # save block 1 (pointer or static address), is it a pointer, (map group, map number) of the grass route
 LOCATION = {
     'BPRE': (0x03005008, True, (3, 19)),      # Route 1
+    'BPGE': (0x03005008, True, (3, 19)),
     'AXVE': (0x02025734, False, (0, 16)),     # Route 101
     'AXPE': (0x02025734, False, (0, 16)),
     'BPEE': (0x03005D8C, True, (0, 16)),
@@ -65,8 +68,30 @@ dump = 'dump' in sys.argv[4:]
 TRAINER_IDS = (0x5A3C, 0xC1E7)
 SB2_STATIC = {'AXVE': 0x02024EA4, 'AXPE': 0x02024EA4}
 data = bytearray(rom_path.read_bytes())
-CALL_CALLBACKS, TRY_GENERATE, ROUTE1, ENEMY, RNG, SB2_PTR = GAMES[bytes(data[0xAC:0xB0]).decode()]
-CREATE_MON, EGG_FN, EGG_IS_TRIGGER = OTHER[bytes(data[0xAC:0xB0]).decode()]
+# Which clean revision the patched ROM was made from: base=<CRC32>, or the
+# verified revision of its game. Addresses come from the harness's tables.
+GAME_CODE = bytes(data[0xAC:0xB0]).decode()
+DEFAULT_BASE = {'BPRE': 0xDD88761C, 'BPGE': 0xDAFFECEC, 'AXVE': 0xAEAC73E6, 'AXPE': 0x9CC4410E, 'BPEE': 0x1F1C08FB}
+BASE = next((int(t[5:], 16) for t in sys.argv[4:] if t.startswith('base=')), DEFAULT_BASE[GAME_CODE])
+SYM = SYMBOLS[BASE]
+
+
+def find_call_callbacks(rom: bytearray) -> int:
+    """CallCallbacks: ldr r4,=gMain; ldr r0,[r4]; cmp r0,#0; beq; bl; ldr r0,[r4,#4]; cmp r0,#0."""
+    hw = lambda o: int.from_bytes(rom[o:o + 2], 'little')
+    for o in range(0, 0x3000, 2):
+        if hw(o) == 0x6820 and hw(o + 2) == 0x2800 and hw(o + 4) & 0xFF00 == 0xD000 and hw(o + 10) == 0x6860:
+            while hw(o) & 0xFF00 != 0xB500:
+                o -= 2
+            return o
+    raise SystemExit('CallCallbacks not found')
+
+
+CALL_CALLBACKS = find_call_callbacks(data)
+TRY_GENERATE = SYM.try_generate_wild - 0x08000000
+ROUTE1, ENEMY, RNG, SB2_PTR = SYM.sample_land_info, SYM.enemy_party, SYM.rng_value, SYM.save_block2_ptr
+CREATE_MON = SYM.create_mon - 0x08000000
+_, EGG_FN, EGG_IS_TRIGGER = OTHER.get(GAME_CODE, (0, 0, False))   # egg mode: verified revisions only
 cave = sp.find_free_space(data, 0x140)
 a = sp.ThumbAsm(cave)
 a.hw(0xB5F0)                                       # push {r4-r7,lr}

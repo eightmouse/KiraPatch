@@ -9,7 +9,7 @@
 Higher shiny odds for Gen 3 Pokemon games, with real shinies that match what the game itself can produce.
 
 > [!NOTE]
-> **3.1.2** is the current version: real shinies in every way the five games create a Pokemon, at the odds you pick, measured on a real emulator. Updating? Re-patch from your clean ROM; your saves carry over. See [What's New](#whats-new).
+> **3.2.0** is the current version: real shinies in every way the five games create a Pokemon, at the odds you pick, measured on a real emulator, now on every known revision of every game. Updating? Re-patch from your clean ROM; your saves carry over. See [What's New](#whats-new).
 
 ## Disclaimer
 KiraPatch is for educational and archival use.
@@ -64,6 +64,8 @@ Any odds from `1/1` to `1/8192` (the base game) work, without freezes.
 In Emerald, a Cute Charm, Static, Magnet Pull, Keen Eye or Intimidate lead (or an active repel, or the Safari Zone) takes the exact path through the game's own code. That's about a quarter of a second per wild encounter at `1/64`, and noticeably longer at very low odds.
 
 ## What's New
+**3.2.0:** every known revision is supported: FireRed Rev 1, LeafGreen Rev 0, Ruby Rev 0 and Rev 1, Sapphire Rev 0 and Rev 1 join the ones already supported. Each was checked against its own unpatched game. [Notes](docs/RELEASE_NOTES_3.2.0.md)
+
 **3.1.2:** wild shiny odds hold even when encounters come close together (3.1.1 kept searching the same nearby stretch of the game's random numbers, which lowered the rate, most at rare odds). From a real Emerald save on a real emulator, 1/512 now gives 1 in 515. [Notes](docs/RELEASE_NOTES_3.1.2.md)
 
 **3.1.1:** daycare eggs no longer come in streaks; outbreak shinies always follow a passing "outbreak" roll, as in the unpatched game; wild shinies come from a realistic distance ahead in the game's random numbers; the old threshold mode is gone. A shiny daycare egg hatched in a real FireRed playthrough is legal in PKHeX 26.12.2. [Notes](docs/RELEASE_NOTES_3.1.1.md)
@@ -108,26 +110,21 @@ Running it with no ROM path also starts guided mode.
 - `--folder PATH`: folder to scan in guided mode
 
 ### Supported ROMs
-ROMs are identified by CRC32 before patching. If a ROM isn't a known clean match, patching is refused.
+ROMs are identified by CRC32 before patching, so file names don't matter. If a ROM isn't a known clean match, patching is refused. Every known revision of the five games is supported:
 
 | Game | Revision | CRC32 |
 |---|---|---|
 | Pokemon FireRed Version (USA) | Rev 0 | `0xDD88761C` |
-| Pokemon LeafGreen Version (USA, Europe) | Rev 1 | `0xDAFFECEC` |
-| Pokemon Ruby Version (USA, Europe) | Rev 2 | `0xAEAC73E6` |
-| Pokemon Sapphire Version (USA, Europe) | Rev 2 | `0x9CC4410E` |
-| Pokemon Emerald Version (USA, Europe) | Rev 0 | `0x1F1C08FB` |
-
-**Coming next:** support for every other revision. They're recognised today but refused until verified:
-
-| Game | Revision | CRC32 |
-|---|---|---|
 | Pokemon FireRed Version (USA, Europe) | Rev 1 | `0x84EE4776` |
 | Pokemon LeafGreen Version (USA) | Rev 0 | `0xD69C96CC` |
-| Pokemon Ruby Version (USA, Europe) | Rev 0, Rev 1 | `0xF0815EE7`, `0x61641576` |
-| Pokemon Sapphire Version | Rev 0 (USA, Europe), Rev 1 (Europe) | `0x554DEDC4`, `0xBAFEDAE5` |
-
-All six already patch cleanly (the same code, moved around); what's left is checking each one against its unpatched game, as was done for the revisions above. If your ROM is one of these, it will be supported in the next release.
+| Pokemon LeafGreen Version (USA, Europe) | Rev 1 | `0xDAFFECEC` |
+| Pokemon Ruby Version (USA, Europe) | Rev 0 | `0xF0815EE7` |
+| Pokemon Ruby Version (USA, Europe) | Rev 1 | `0x61641576` |
+| Pokemon Ruby Version (USA, Europe) | Rev 2 | `0xAEAC73E6` |
+| Pokemon Sapphire Version (USA, Europe) | Rev 0 | `0x554DEDC4` |
+| Pokemon Sapphire Version (Europe) | Rev 1 | `0xBAFEDAE5` |
+| Pokemon Sapphire Version (USA, Europe) | Rev 2 | `0x9CC4410E` |
+| Pokemon Emerald Version (USA, Europe) | Rev 0 | `0x1F1C08FB` |
 
 ## Upgrading from 3.x
 - Re-patch from your clean ROM (not an already-patched one, which KiraPatch refuses anyway). Saves carry over.

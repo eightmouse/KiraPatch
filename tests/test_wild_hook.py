@@ -84,7 +84,7 @@ class LcgDistanceTests(unittest.TestCase):
 class RevisionGateTests(unittest.TestCase):
     def test_only_verified_revisions_are_patched(self):
         verified = {spec.name + spec.revision for spec in ROM_SPECS if reroll_supported(spec)}
-        self.assertEqual(len(verified), 5)
+        self.assertEqual(len(verified), 11)               # every known revision (3.2.0)
         plan = build_odds_plan(64, 'auto')
         for spec in ROM_SPECS:
             if reroll_supported(spec):

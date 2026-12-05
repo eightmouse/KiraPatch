@@ -205,6 +205,13 @@ VERIFIED_REROLL_CRCS = {
     0xAEAC73E6,  # Ruby (USA, Europe) Rev 2
     0x9CC4410E,  # Sapphire (USA, Europe) Rev 2
     0x1F1C08FB,  # Emerald (USA, Europe)
+    # 3.2.0: every other revision, each verified against its own unpatched game.
+    0x84EE4776,  # FireRed (USA, Europe) Rev 1
+    0xD69C96CC,  # LeafGreen (USA) Rev 0
+    0xF0815EE7,  # Ruby (USA, Europe) Rev 0
+    0x61641576,  # Ruby (USA, Europe) Rev 1
+    0x554DEDC4,  # Sapphire (USA, Europe) Rev 0
+    0xBAFEDAE5,  # Sapphire (Europe) Rev 1
 }
 
 
@@ -972,7 +979,7 @@ def patch_data_pidloop(data: bytearray, spec: RomSpec, plan: OddsPlan) -> list[s
     if not reroll_supported(spec):
         raise ValueError(
             f"{spec.name} Rev {spec.revision} isn't supported by this version yet. Supported: "
-            "FireRed Rev 0, LeafGreen Rev 1, Ruby Rev 2, Sapphire Rev 2 and Emerald."
+            "every known revision of FireRed, LeafGreen, Ruby, Sapphire and Emerald."
         )
     cmp_offset = shiny_check_site(spec).offset
     create_box_call = find_create_box_mon_call_layout(data, cmp_offset)[0] - 4
