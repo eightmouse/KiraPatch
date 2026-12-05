@@ -3,7 +3,7 @@
 patched vs vanilla at the committed RNG state, then PKHeX on shiny catches
 (Feebas and the other Super Rod catches the same attempts can give).
 
-Needs the clean ROMs in .roms/ and the headless PKHeX runtime in
+Needs the clean ROMs in .roms/ (found by checksum, any file names) and the headless PKHeX runtime in
 artifacts/legality_runtime_261202 (see docs/TOOLING_BASELINE.md). The larger
 sweeps (leads, other spots) run through cpu_sweep.py --wild --rod 2 --feebas 1.
 
@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT))
 from gen3_cpu import Gen3Cpu, SAVEBLOCK2_BUFFER, PARTY_MON_SIZE  # noqa: E402
 from cpu_sweep import patch_in_memory, comparable  # noqa: E402
+from rom_paths import find_rom  # noqa: E402
 
 GAMES = [('ruby', 'Ruby'), ('sapphire', 'Sapphire'), ('emerald', 'Emerald')]
 FEEBAS = 328
@@ -38,7 +39,7 @@ def trainer_ids(pick: random.Random) -> tuple[int, int]:
 
 
 for game, rom_name in GAMES:
-    clean = (ROOT / f'.roms/Pokemon - {rom_name}.gba').read_bytes()
+    clean = find_rom(rom_name).read_bytes()
     vanilla = Gen3Cpu(clean)
     patched_rom, _, _ = patch_in_memory(clean, 1, 'auto')
     patched = Gen3Cpu(patched_rom, vanilla.sym, base_rom=clean)

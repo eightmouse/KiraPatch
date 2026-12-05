@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Roamers: the game's own creation + met-time rebuild, patched vs vanilla, then PKHeX.
 
-Needs the clean ROMs in .roms/ and the headless PKHeX runtime in
+Needs the clean ROMs in .roms/ (found by checksum, any file names) and the headless PKHeX runtime in
 artifacts/legality_runtime_261202 (see docs/TOOLING_BASELINE.md).
 
     python tools/check_roamers.py [output-dir]
@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT))
 from gen3_cpu import Gen3Cpu, SAVEBLOCK1_BUFFER, SAVEBLOCK2_BUFFER, PARTY_MON_SIZE  # noqa: E402
 from cpu_sweep import patch_in_memory, lcg_distance, advance  # noqa: E402
+from rom_paths import find_rom  # noqa: E402
 
 # game, rom, CreateInitialRoamerMon, its argument (Emerald: createLatios), CreateRoamerMonInstance,
 # static save block 1 (RS) or None, (map group, map num) of a route the roamer visits
@@ -46,7 +47,7 @@ def roamer(cpu, init, arg, instance, sb1_static, location, seed, tid, sid):
 
 
 for game, rom_name, init, arg, instance, sb1, location in CASES:
-    clean = (ROOT / f'.roms/Pokemon - {rom_name}.gba').read_bytes()
+    clean = find_rom(rom_name).read_bytes()
     vanilla = Gen3Cpu(clean)
     for odds, n in ((64, 300), (1, 30)):
         pb, plan, _ = patch_in_memory(clean, odds, 'auto')

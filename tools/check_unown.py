@@ -2,7 +2,7 @@
 """Tanoby Unown (FRLG): the game's own TryGenerateWildMon in each Tanoby chamber,
 patched vs vanilla at the committed RNG state, then PKHeX on shiny Unown.
 
-Needs the clean ROMs in .roms/ and the headless PKHeX runtime in
+Needs the clean ROMs in .roms/ (found by checksum, any file names) and the headless PKHeX runtime in
 artifacts/legality_runtime_261202 (see docs/TOOLING_BASELINE.md). The larger
 sweeps run through cpu_sweep.py --wild --table <chamber table> --map-num <chamber>.
 
@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT))
 from gen3_cpu import Gen3Cpu, SAVEBLOCK1_BUFFER, SAVEBLOCK2_BUFFER, PARTY_MON_SIZE  # noqa: E402
 from cpu_sweep import patch_in_memory, comparable  # noqa: E402
+from rom_paths import find_rom  # noqa: E402
 
 # game, ROM, land tables of the seven chambers (map group 2, numbers 27-33)
 GAMES = [
@@ -40,7 +41,7 @@ def trainer_ids(pick: random.Random) -> tuple[int, int]:
 
 
 for game, rom_name, tables in GAMES:
-    clean = (ROOT / f'.roms/Pokemon - {rom_name}.gba').read_bytes()
+    clean = find_rom(rom_name).read_bytes()
     vanilla = Gen3Cpu(clean)
     patched_rom, _, _ = patch_in_memory(clean, 1, 'auto')
     patched = Gen3Cpu(patched_rom, vanilla.sym, base_rom=clean)

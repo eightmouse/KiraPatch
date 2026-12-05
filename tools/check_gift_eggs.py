@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Gift eggs: the game's own CreateEgg, patched vs vanilla, then PKHeX on shiny eggs.
 
-Needs the clean ROMs in .roms/ and the headless PKHeX runtime in
+Needs the clean ROMs in .roms/ (found by checksum, any file names) and the headless PKHeX runtime in
 artifacts/legality_runtime_261202 (see docs/TOOLING_BASELINE.md).
 
     python tools/check_gift_eggs.py [output-dir]
@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT))
 from gen3_cpu import Gen3Cpu, MON_BUFFER, SAVEBLOCK2_BUFFER, PARTY_MON_SIZE  # noqa: E402
 from cpu_sweep import patch_in_memory, lcg_distance, advance  # noqa: E402
+from rom_paths import find_rom  # noqa: E402
 
 CASES = [
     ('firered', 'Fire Red', 0x08046150, 175),   # Togepi
@@ -40,7 +41,7 @@ def make_egg(cpu, create_egg, species, seed, tid, sid):
 
 
 for game, rom_name, create_egg, species in CASES:
-    clean = (ROOT / f'.roms/Pokemon - {rom_name}.gba').read_bytes()
+    clean = find_rom(rom_name).read_bytes()
     vanilla = Gen3Cpu(clean)
     for odds, n in ((64, 400), (1, 40)):
         pb, plan, _ = patch_in_memory(clean, odds, 'auto')

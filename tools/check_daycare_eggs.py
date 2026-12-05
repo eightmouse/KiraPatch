@@ -6,7 +6,7 @@ half stored by the daycare). Emerald: _TriggerPendingDaycareEgg (whole PID,
 Random2 high half seeded from gMain.vblankCounter2, Everstone loop), then
 SetInitialEggData builds the egg from the stored PID.
 
-Needs the clean ROMs in .roms/ and the headless PKHeX runtime in
+Needs the clean ROMs in .roms/ (found by checksum, any file names) and the headless PKHeX runtime in
 artifacts/legality_runtime_261202 (see docs/TOOLING_BASELINE.md).
 
     python tools/check_daycare_eggs.py [output-dir]
@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT))
 from gen3_cpu import Gen3Cpu, MON_BUFFER, SAVEBLOCK2_BUFFER, PARTY_MON_SIZE  # noqa: E402
 from cpu_sweep import patch_in_memory, comparable  # noqa: E402
+from rom_paths import find_rom  # noqa: E402
 
 # game, ROM, SetInitialEggData, _TriggerPendingDaycareEgg (Emerald), &gMain (Emerald), egg species
 CASES = [
@@ -115,7 +116,7 @@ def make_egg(cpu, case, seed, tid, sid, low, vblank, everstone_parent):
 
 for case in CASES:
     game, rom_name = case[0], case[1]
-    clean = (ROOT / f'.roms/Pokemon - {rom_name}.gba').read_bytes()
+    clean = find_rom(rom_name).read_bytes()
     vanilla = Gen3Cpu(clean)
     variants = [('', None)]
     if case[3]:
