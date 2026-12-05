@@ -9,11 +9,7 @@
 Higher shiny odds for Gen 3 Pokemon games, with real shinies that match what the game itself can produce.
 
 > [!NOTE]
-> **3.1.2** fixes wild shiny odds coming out lower than the setting when encounters are close together (worst at rare odds). Re-patch from your clean ROM. Measured on a real emulator from a real Emerald save: 1/512 gives 1 in 515.
->
-> **3.1.1** makes shinies even harder to tell apart from the unpatched game (daycare eggs no longer come in streaks, outbreak and wild shinies line up with the game's own rolls and timing) and removes the old threshold mode. See [What's New](#whats-new-in-310).
->
-> **3.1.0** fixed wild shiny odds (in 3.0.0 they were lower than the setting and came in streaks) and now covers every way the games create a Pokemon: mass outbreaks, Feebas, Tanoby Unown and daycare eggs too. Coming from 3.0.0? Re-patch from your clean ROM; see [What's New in 3.1.0](#whats-new-in-310).
+> **3.1.2** is the current version: real shinies in every way the five games create a Pokemon, at the odds you pick, measured on a real emulator. Updating? Re-patch from your clean ROM; your saves carry over. See [What's New](#whats-new).
 
 ## Disclaimer
 KiraPatch is for educational and archival use.
@@ -67,21 +63,20 @@ Any odds from `1/1` to `1/8192` (the base game) work, without freezes.
 
 In Emerald, a Cute Charm, Static, Magnet Pull, Keen Eye or Intimidate lead (or an active repel, or the Safari Zone) takes the exact path through the game's own code. That's about a quarter of a second per wild encounter at `1/64`, and noticeably longer at very low odds.
 
-## What's New in 3.1.0
-**3.1.2:** wild shiny odds now hold even when encounters come close together (3.1.1 searched the same nearby stretch of random numbers again and again, which lowered the rate, most at rare odds). Notes: [RELEASE_NOTES_3.1.2.md](docs/RELEASE_NOTES_3.1.2.md).
+## What's New
+**3.1.2:** wild shiny odds hold even when encounters come close together (3.1.1 kept searching the same nearby stretch of the game's random numbers, which lowered the rate, most at rare odds). From a real Emerald save on a real emulator, 1/512 now gives 1 in 515. [Notes](docs/RELEASE_NOTES_3.1.2.md)
 
-**3.1.1:** daycare eggs no longer come in streaks when picked up close together; outbreak shinies always follow a passing "outbreak" roll, as in the unpatched game; wild shinies come from a short, realistic distance ahead in the game's random numbers (an Emerald RNG expert can't date them to an implausible play time); the old threshold mode is gone. A shiny daycare egg hatched in a real FireRed playthrough checks out legal in PKHeX 26.12.2. Notes: [RELEASE_NOTES_3.1.1.md](docs/RELEASE_NOTES_3.1.1.md).
+**3.1.1:** daycare eggs no longer come in streaks; outbreak shinies always follow a passing "outbreak" roll, as in the unpatched game; wild shinies come from a realistic distance ahead in the game's random numbers; the old threshold mode is gone. A shiny daycare egg hatched in a real FireRed playthrough is legal in PKHeX 26.12.2. [Notes](docs/RELEASE_NOTES_3.1.1.md)
 
-- **Fixed: wild shiny odds.** In 3.0.0 they were lower than the setting you picked and came in streaks with long dry spells. Two causes: encounters close together searched mostly the same stretch of the game's random numbers, and the game's once-a-frame interrupt could spoil a shiny the patch had found. Both are fixed and measured on a real emulator: 1/2 gives about 50% and 1/64 about 1 in 64 in FireRed, Ruby and Emerald. Shinies from 3.0.0 were always legal, and starters, gifts and legendaries were never affected.
+**3.1.0:** [Notes](docs/RELEASE_NOTES_3.1.0.md)
+- **Fixed: wild shiny odds.** In 3.0.0 they were lower than the setting and came in streaks with long dry spells. Shinies from 3.0.0 were always legal, and starters, gifts and legendaries were never affected.
 - **Mass outbreaks** (Ruby/Sapphire/Emerald, the TV outbreaks like Seedot and Skitty), with ability leads and repels.
 - **Feebas** on Route 119 (Ruby/Sapphire/Emerald), with any lead. How often you hook Feebas versus Carvanha is unchanged.
 - **Unown in the Tanoby Ruins** (FireRed/LeafGreen), every letter in every chamber.
 - **Daycare eggs** in all five games, Emerald's Everstone breeding included. The egg's shininess is decided when you take it from the Day Care Man (in Emerald, when the egg appears), and it hatches shiny.
 - **Patcher window:** a "Report a bug" link that opens a pre-filled GitHub issue, a clear message for ROMs that are already patched, and fixes for the stuck drop highlight, Escape in the odds box and a rare stuck "Patching…".
 
-Every way the five games create a Pokemon is now covered: starters, gifts, legendaries, roamers, gift and daycare eggs, and wild encounters (grass, surfing, fishing, Rock Smash, Safari, outbreaks, Feebas, Tanoby Unown).
-
-Full notes: [RELEASE_NOTES_3.1.0.md](docs/RELEASE_NOTES_3.1.0.md).
+Every way the five games create a Pokemon is covered: starters, gifts, legendaries, roamers, gift and daycare eggs, and wild encounters (grass, surfing, fishing, Rock Smash, Safari, outbreaks, Feebas, Tanoby Unown).
 
 ## How Do I Patch The ROM?
 ### Standalone Windows EXE
@@ -125,9 +120,9 @@ ROMs are identified by CRC32 before patching. If a ROM isn't a known clean match
 
 These revisions are recognised but not supported yet, because they haven't been verified with the new engine: FireRed (USA, Europe) Rev 1 `0x84EE4776`, LeafGreen (USA) Rev 0 `0xD69C96CC`, Ruby Rev 0 `0xF0815EE7` and Rev 1 `0x61641576`, Sapphire Rev 0 `0x554DEDC4` and (Europe) Rev 1 `0xBAFEDAE5`.
 
-## Upgrading from 3.0.0
-- Re-patch from your clean ROM (not your 3.0.0-patched one, which KiraPatch refuses anyway). Saves carry over.
-- Nothing you caught with 3.0.0 needs fixing: its shinies are legal; only the odds were off.
+## Upgrading from 3.x
+- Re-patch from your clean ROM (not an already-patched one, which KiraPatch refuses anyway). Saves carry over.
+- Nothing you caught with an earlier 3.x version needs fixing: its shinies are legal; only how often you got them changed.
 
 ## Upgrading from 2.0.0
 - The patching engine is new. `auto` (the default) now uses it, and the old `canonical`/`reroll` names point to it too.
