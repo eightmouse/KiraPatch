@@ -118,7 +118,16 @@ ROMs are identified by CRC32 before patching. If a ROM isn't a known clean match
 | Pokemon Sapphire Version (USA, Europe) | Rev 2 | `0x9CC4410E` |
 | Pokemon Emerald Version (USA, Europe) | Rev 0 | `0x1F1C08FB` |
 
-These revisions are recognised but not supported yet, because they haven't been verified with the new engine: FireRed (USA, Europe) Rev 1 `0x84EE4776`, LeafGreen (USA) Rev 0 `0xD69C96CC`, Ruby Rev 0 `0xF0815EE7` and Rev 1 `0x61641576`, Sapphire Rev 0 `0x554DEDC4` and (Europe) Rev 1 `0xBAFEDAE5`.
+**Coming next:** support for every other revision. They're recognised today but refused until verified:
+
+| Game | Revision | CRC32 |
+|---|---|---|
+| Pokemon FireRed Version (USA, Europe) | Rev 1 | `0x84EE4776` |
+| Pokemon LeafGreen Version (USA) | Rev 0 | `0xD69C96CC` |
+| Pokemon Ruby Version (USA, Europe) | Rev 0, Rev 1 | `0xF0815EE7`, `0x61641576` |
+| Pokemon Sapphire Version | Rev 0 (USA, Europe), Rev 1 (Europe) | `0x554DEDC4`, `0xBAFEDAE5` |
+
+All six already patch cleanly (the same code, moved around); what's left is checking each one against its unpatched game, as was done for the revisions above. If your ROM is one of these, it will be supported in the next release.
 
 ## Upgrading from 3.x
 - Re-patch from your clean ROM (not an already-patched one, which KiraPatch refuses anyway). Saves carry over.
