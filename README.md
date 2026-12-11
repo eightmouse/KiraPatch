@@ -8,6 +8,8 @@
 
 Higher shiny odds for Gen 3 Pokemon games, with real shinies that match what the game itself can produce.
 
+<p align="center"><img src="assets/media/kirapatch_demo.gif" alt="KiraPatch: add ROMs, pick the odds, patch" width="640"></p>
+
 > [!NOTE]
 > **3.2.0** is the current version: real shinies in every way the five games create a Pokemon, at the odds you pick, measured on a real emulator, now on every known revision of every game. Updating? Re-patch from your clean ROM; your saves carry over. See [What's New](#whats-new).
 
